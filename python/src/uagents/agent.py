@@ -1603,9 +1603,12 @@ class Agent(Sink):
                     message,
                     session,
                 ) = await self._message_queue.get()
-                await self._process_single_message(
-                    schema_digest, sender, message, session
-                )
+                try:
+                    await self._process_single_message(
+                        schema_digest, sender, message, session
+                    )
+                except Exception as ex:
+                    self._logger.exception(f"Error processing message: {ex}")
         except (asyncio.CancelledError, KeyboardInterrupt):
             # Drain remaining messages from queue using get_nowait()
             while not self._message_queue.empty():
