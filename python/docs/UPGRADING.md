@@ -5,6 +5,7 @@ This guide helps you migrate between major versions of uAgents and uagents-core.
 ## Table of Contents
 
 - [REST Endpoint Access Control](#rest-endpoint-access-control)
+- [Removed: Rebinding `uagents.asgi.HOST`](#removed-rebinding-uagentsasgihost)
 - [Error Propagation Fix (0.4.1)](#error-propagation-fix-041)
 - [From uagents-core 0.3.x to 0.4.0](#from-uagents-core-03x-to-040)
 - [Version Compatibility Matrix](#version-compatibility-matrix)
@@ -87,6 +88,26 @@ pass the proxy addresses explicitly:
 ```python
 agent = Agent(name="alice", forwarded_allow_ips="10.0.0.5,10.0.0.6")
 ```
+
+### Removed: Rebinding `uagents.asgi.HOST`
+
+Workarounds that rebind the module constant no longer have any effect:
+
+```python
+import uagents.asgi
+uagents.asgi.HOST = "127.0.0.1"  # silently ignored
+
+agent = Agent(name="alice")      # still binds 0.0.0.0
+```
+
+The address is now a `host` parameter, read when the agent is constructed:
+
+```python
+agent = Agent(name="alice", host="127.0.0.1")
+```
+
+If you relied on the rebind, switch to the `host` argument — deployments that
+kept it will bind to all interfaces again after upgrading.
 
 ---
 
