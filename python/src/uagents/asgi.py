@@ -402,12 +402,6 @@ class ASGIServer:
             )
             return
 
-        expects_response = headers.get(b"x-uagents-connection") == b"sync"  # type: ignore
-
-        if expects_response:
-            # Add a future that will be resolved once the query is answered
-            self._queries[(env.sender, env.session)] = asyncio.Future()
-
         if not is_user_address(env.sender):  # verify signature if sent from agent
             try:
                 env.verify()
@@ -434,6 +428,12 @@ class ASGIServer:
                 body={"error": "invalid payload encoding"},
             )
             return
+
+        expects_response = headers.get(b"x-uagents-connection") == b"sync"  # type: ignore
+
+        if expects_response:
+            # Add a future that will be resolved once the query is answered
+            self._queries[(env.sender, env.session)] = asyncio.Future()
 
         await dispatcher.dispatch_msg(
             sender=env.sender,
