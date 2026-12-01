@@ -44,7 +44,7 @@ class ExternalStorage:
             raise ValueError(
                 "Either an identity or an API token must be provided for authentication"
             )
-        self.storage_url = storage_url or AgentverseConfig().storage_endpoint
+        self.storage_url = storage_url or AgentverseConfig().storage_api
 
     def _make_attestation(self) -> str:
         nonce = token_bytes(32)
