@@ -659,6 +659,148 @@ class TestServer(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
+    async def test_sync_query_not_registered_on_verification_failure(self):
+        """A sync request failing signature verification must not leak a pending query."""
+        message = Message(message="hello")
+        env = Envelope(
+            version=1,
+            sender=self.bob.address,
+            target=self.agent.address,
+            session=uuid.uuid4(),
+            schema_digest=Model.build_schema_digest(message),
+        )
+        env.encode_payload(message.model_dump_json())
+        env.sign(self.agent._identity)  # signed by the wrong agent
+
+        mock_send = AsyncMock()
+        with patch("uagents.asgi._read_asgi_body") as mock_receive:
+            mock_receive.return_value = env.model_dump_json().encode()
+            await self.agent._server(
+                scope={
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/submit",
+                    "headers": {
+                        b"content-type": b"application/json",
+                        b"x-uagents-connection": b"sync",
+                    },
+                },
+                receive=None,
+                send=mock_send,
+            )
+        mock_send.assert_has_calls(
+            [
+                call(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [[b"content-type", b"application/json"]],
+                    }
+                ),
+                call(
+                    {
+                        "type": "http.response.body",
+                        "body": b'{"error": "Signature verification failed"}',
+                    }
+                ),
+            ]
+        )
+        self.assertEqual(self.agent._server._queries, {})
+
+    async def test_sync_query_not_registered_on_unroutable_target(self):
+        """A sync request for an unroutable target must not leak a pending query."""
+        message = Message(message="hello")
+        env = Envelope(
+            version=1,
+            sender=self.bob.address,
+            target=generate_user_address(),
+            session=uuid.uuid4(),
+            schema_digest=Model.build_schema_digest(message),
+        )
+        env.encode_payload(message.model_dump_json())
+        env.sign(self.bob._identity)
+
+        mock_send = AsyncMock()
+        with patch("uagents.asgi._read_asgi_body") as mock_receive:
+            mock_receive.return_value = env.model_dump_json().encode()
+            await self.agent._server(
+                scope={
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/submit",
+                    "headers": {
+                        b"content-type": b"application/json",
+                        b"x-uagents-connection": b"sync",
+                    },
+                },
+                receive=None,
+                send=mock_send,
+            )
+        mock_send.assert_has_calls(
+            [
+                call(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [[b"content-type", b"application/json"]],
+                    }
+                ),
+                call(
+                    {
+                        "type": "http.response.body",
+                        "body": b'{"error": "unable to route envelope"}',
+                    }
+                ),
+            ]
+        )
+        self.assertEqual(self.agent._server._queries, {})
+
+    async def test_sync_query_not_registered_on_invalid_payload(self):
+        """A sync request with an undecodable payload must not leak a pending query."""
+        env = Envelope(
+            version=1,
+            sender=generate_user_address(),
+            target=self.agent.address,
+            session=uuid.uuid4(),
+            schema_digest=Model.build_schema_digest(Message),
+        )
+        env.payload = base64.b64encode(b"\xff\xfe").decode()
+
+        mock_send = AsyncMock()
+        with patch("uagents.asgi._read_asgi_body") as mock_receive:
+            mock_receive.return_value = env.model_dump_json().encode()
+            await self.agent._server(
+                scope={
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/submit",
+                    "headers": {
+                        b"content-type": b"application/json",
+                        b"x-uagents-connection": b"sync",
+                    },
+                },
+                receive=None,
+                send=mock_send,
+            )
+        mock_send.assert_has_calls(
+            [
+                call(
+                    {
+                        "type": "http.response.start",
+                        "status": 400,
+                        "headers": [[b"content-type", b"application/json"]],
+                    }
+                ),
+                call(
+                    {
+                        "type": "http.response.body",
+                        "body": b'{"error": "invalid payload encoding"}',
+                    }
+                ),
+            ]
+        )
+        self.assertEqual(self.agent._server._queries, {})
+
     async def test_message_success_streamed_body(self):
         """A body arriving in multiple chunks under the limit must be read normally."""
         message = Message(message="hello")
