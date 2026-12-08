@@ -282,6 +282,9 @@ class FairBuffer(Generic[T]):
         on_overflow: Callable[[str, list[T]], None] | None = None,
         drop_notice: Callable[[str, int, datetime], T | None] | None = None,
     ) -> None:
+        if per_agent_cap < 1:
+            raise ValueError("per_agent_cap must be >= 1")
+
         self._buffers: OrderedDict[str, list[T]] = OrderedDict()
         self._per_agent_cap = per_agent_cap
         self._wake: asyncio.Event = asyncio.Event()
@@ -289,6 +292,7 @@ class FairBuffer(Generic[T]):
         self._is_shutdown = False
         self._on_overflow = on_overflow
         self._drop_notice = drop_notice
+        self._in_overflow_hook = False
 
     @property
     def is_shutdown(self) -> bool:
@@ -336,6 +340,9 @@ class FairBuffer(Generic[T]):
         consumer can drain the buffer.  The served agent is rotated to the
         back of the queue.
         """
+        if max_items < 1:
+            raise ValueError("max_items must be >= 1")
+
         while not self._buffers:
             if self._is_shutdown:
                 return None
@@ -376,13 +383,21 @@ class FairBuffer(Generic[T]):
         self._drops[address] = (prev_count + count, first_at)
 
     def _notify_overflow(self, address: str, dropped: list[T]) -> None:
-        """Hand dropped items back to the producer's ``on_overflow`` hook."""
-        if self._on_overflow is None:
+        """Hand dropped items back to the producer's ``on_overflow`` hook.
+
+        Re-entrant calls are suppressed: the buffer is at cap whenever this
+        fires, so a callback that re-pushes the dropped items would recurse
+        without bound.
+        """
+        if self._on_overflow is None or self._in_overflow_hook:
             return
+        self._in_overflow_hook = True
         try:
             self._on_overflow(address, dropped)
         except Exception:  # noqa: BLE001 - hooks must never raise into push
             logger.exception("on_overflow callback failed for %s", address)
+        finally:
+            self._in_overflow_hook = False
 
     def _guarded_drop_notice(
         self, address: str, count: int, first_drop_at: datetime

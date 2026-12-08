@@ -385,6 +385,23 @@ class TestFairBufferHooks:
         assert buffer._drops["agent-a"][0] == 1
 
     @pytest.mark.asyncio
+    async def test_on_overflow_repush_does_not_recurse(self):
+        calls: list[list[dict]] = []
+
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            calls.append(dropped)
+            buffer.push(address, dropped)  # contract-violating re-push
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, on_overflow=on_overflow)
+        assert buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}]) is True
+
+        # The hook fired once; its re-push recorded another drop but the
+        # guard suppressed the nested hook call.
+        assert calls == [[{"id": 3}]]
+        assert buffer._drops["agent-a"][0] == 2
+        assert buffer._buffers["agent-a"] == [{"id": 1}, {"id": 2}]
+
+    @pytest.mark.asyncio
     async def test_drop_notice_returning_none_reserves_no_slot(self):
         calls: list[tuple[str, int]] = []
 
@@ -461,6 +478,19 @@ class TestFairBufferHooks:
         await buffer.pop(10)
 
         assert counts == [3]
+
+
+class TestFairBufferBounds:
+    def test_per_agent_cap_below_one_raises(self):
+        with pytest.raises(ValueError):
+            FairBuffer(per_agent_cap=0)
+
+    @pytest.mark.asyncio
+    async def test_pop_max_items_below_one_raises(self):
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2)
+        buffer.push("agent-a", [{"id": 1}])
+        with pytest.raises(ValueError):
+            await buffer.pop(0)
 
 
 # ---------------------------------------------------------------------------
