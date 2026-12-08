@@ -35,6 +35,8 @@ from uagents_core.transport import RetryTransport
 # (still visible if the app forces the httpx logger down to DEBUG explicitly).
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+logger = logging.getLogger(__name__)
+
 EventCategory = Literal["system", "user"]
 EventKind = Literal["error", "info", "message"]
 MessageDirection = Literal["received", "sent"]
@@ -245,7 +247,9 @@ class EventIngestionOptions(BaseModel):
 T = TypeVar("T")
 
 
-def _batch_event_drop_notice(count: int, first_drop_at: datetime) -> BatchEvent:
+def _batch_event_drop_notice(
+    address: str, count: int, first_drop_at: datetime
+) -> BatchEvent:
     """Build the synthetic drop notice used by :class:`FairEventBuffer`."""
     return BatchEvent(
         category="user",
@@ -266,21 +270,24 @@ class FairBuffer(Generic[T]):
     """Per-agent buffer with round-robin scheduling.
 
     Items are grouped by agent address.  ``pop`` cycles through agents so
-    no single agent can starve others.  Optional ``drop_notice`` injects a
-    synthetic item when overflow drops are reported on ``pop``.
+    no single agent can starve others.  Optional ``on_overflow`` receives
+    the items dropped by an overflowing ``push``, and ``drop_notice`` may
+    inject a synthetic item when recorded drops are consumed on ``pop``.
     """
 
     def __init__(
         self,
         per_agent_cap: int,
         *,
-        drop_notice: Callable[[int, datetime], T] | None = None,
+        on_overflow: Callable[[str, list[T]], None] | None = None,
+        drop_notice: Callable[[str, int, datetime], T | None] | None = None,
     ) -> None:
         self._buffers: OrderedDict[str, list[T]] = OrderedDict()
         self._per_agent_cap = per_agent_cap
         self._wake: asyncio.Event = asyncio.Event()
         self._drops: dict[str, tuple[int, datetime]] = {}
         self._is_shutdown = False
+        self._on_overflow = on_overflow
         self._drop_notice = drop_notice
 
     @property
@@ -307,9 +314,11 @@ class FairBuffer(Generic[T]):
             else:
                 buffer.extend(items[:remaining])
                 self._record_drop(address, len(items) - remaining)
+                self._notify_overflow(address, items[remaining:])
             self._wake.set()
         else:
             self._record_drop(address, len(items))
+            self._notify_overflow(address, items)
 
         return True
 
@@ -337,24 +346,23 @@ class FairBuffer(Generic[T]):
         address, items = self._buffers.popitem(last=False)
         drops = self._drops.pop(address, None)
 
-        item_limit = (
-            max_items - 1
-            if drops is not None and self._drop_notice is not None
-            else max_items
-        )
+        notice: T | None = None
+        if drops is not None:
+            count, first_drop_at = drops
+            if self._drop_notice is not None:
+                notice = self._guarded_drop_notice(address, count, first_drop_at)
+            else:
+                logger.warning(
+                    "Dropped %d item(s) for %s due to full buffer", count, address
+                )
 
+        item_limit = max_items - 1 if notice is not None else max_items
         if len(items) > item_limit:
             self._buffers[address] = items[item_limit:]
             items = items[:item_limit]
 
-        if drops is not None:
-            count, first_drop_at = drops
-            if self._drop_notice is not None:
-                items.append(self._drop_notice(count, first_drop_at))
-            else:
-                logging.getLogger(__name__).warning(
-                    "Dropped %d item(s) for %s due to full buffer", count, address
-                )
+        if notice is not None:
+            items.append(notice)
 
         return address, items
 
@@ -366,6 +374,25 @@ class FairBuffer(Generic[T]):
     def _record_drop(self, address: str, count: int) -> None:
         prev_count, first_at = self._drops.get(address, (0, _utc_now()))
         self._drops[address] = (prev_count + count, first_at)
+
+    def _notify_overflow(self, address: str, dropped: list[T]) -> None:
+        """Hand dropped items back to the producer's ``on_overflow`` hook."""
+        if self._on_overflow is None:
+            return
+        try:
+            self._on_overflow(address, dropped)
+        except Exception:  # noqa: BLE001 - hooks must never raise into push
+            logger.exception("on_overflow callback failed for %s", address)
+
+    def _guarded_drop_notice(
+        self, address: str, count: int, first_drop_at: datetime
+    ) -> T | None:
+        """Call the ``drop_notice`` hook, treating failures as ``None``."""
+        try:
+            return self._drop_notice(address, count, first_drop_at)
+        except Exception:  # noqa: BLE001 - hooks must never raise into pop
+            logger.exception("drop_notice callback failed for %s", address)
+            return None
 
 
 class FairEventBuffer(FairBuffer[BatchEvent]):
