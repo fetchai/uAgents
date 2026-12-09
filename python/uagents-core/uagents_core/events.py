@@ -15,8 +15,7 @@ import asyncio
 import contextlib
 import logging
 import platform
-from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from importlib.metadata import version as _package_version
 from secrets import token_bytes
 from typing import Any, Literal
@@ -27,6 +26,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from uagents_core.config import AgentverseConfig
 from uagents_core.identity import Identity
+from uagents_core.queue import FairBuffer, _utc_now
 from uagents_core.storage import compute_attestation
 from uagents_core.transport import RetryTransport
 
@@ -57,10 +57,6 @@ DEFAULT_EVENTS_SHUTDOWN_DRAIN_TIMEOUT_S = 5.0
 # Resolved once at import time and used as the default for event metadata so
 # callers (e.g. the uAgents runtime) don't need to compute or thread it through.
 DEFAULT_SDK_VERSION = _package_version("uagents-core")
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 class OperatingSystemMetadata(BaseModel):
@@ -242,113 +238,36 @@ class EventIngestionOptions(BaseModel):
     )
 
 
-class FairEventBuffer:
-    """Per-agent event buffer with round-robin scheduling.
+def _batch_event_drop_notice(
+    address: str, count: int, first_drop_at: datetime
+) -> BatchEvent:
+    """Build the synthetic drop notice used by :class:`FairEventBuffer`."""
+    return BatchEvent(
+        category="user",
+        kind="info",
+        timestamp=first_drop_at,
+        message=(
+            f"{count} event(s) dropped due to full "
+            f"buffer (resumed at {_utc_now().isoformat()})"
+        ),
+        metadata={
+            "dropped_count": count,
+            "reason": "buffer_full",
+        },
+    )
 
-    Events are grouped by agent address.  ``pop`` cycles through
-    agents so no single agent can starve others, regardless of
-    how many events it produces.
+
+class FairEventBuffer(FairBuffer[BatchEvent]):
+    """:class:`FairBuffer` specialised for ``BatchEvent`` telemetry.
+
+    Overflow drops are reported as a synthetic ``BatchEvent`` on ``pop``.
     """
 
     def __init__(
         self,
         per_agent_cap: int = DEFAULT_EVENTS_MAX_BATCH_EVENTS,
     ) -> None:
-        self._buffers: OrderedDict[str, list[BatchEvent]] = OrderedDict()
-        self._per_agent_cap = per_agent_cap
-        self._wake: asyncio.Event = asyncio.Event()
-        self._drops: dict[str, tuple[int, datetime]] = {}
-        self._is_shutdown = False
-
-    @property
-    def is_shutdown(self) -> bool:
-        return self._is_shutdown
-
-    def push(self, address: str, events: list[BatchEvent]) -> bool:
-        """Buffer events for an agent, dropping overflow.
-
-        Returns ``False`` if the buffer has been shut down.
-        """
-        if not events:
-            return True
-
-        if self._is_shutdown:
-            return False
-
-        buffer = self._buffers.setdefault(address, [])
-        remaining = self._per_agent_cap - len(buffer)
-
-        if remaining > 0:
-            if remaining >= len(events):
-                buffer.extend(events)
-            else:
-                buffer.extend(events[:remaining])
-                self._record_drop(address, len(events) - remaining)
-            self._wake.set()
-        else:
-            self._record_drop(address, len(events))
-
-        return True
-
-    async def pop(
-        self,
-        max_events: int,
-        timeout: float = 1.0,
-    ) -> tuple[str, list[BatchEvent]] | None:
-        """Take up to *max_events* from the next agent.
-
-        Blocks until events are available.  Returns ``None`` only when
-        the buffer has been shut down and is empty (the caller's signal
-        to exit).
-
-        During shutdown, returns remaining events without waiting so
-        the consumer can drain the buffer.  The served agent is rotated
-        to the back of the queue.
-        """
-        while not self._buffers:
-            if self._is_shutdown:
-                return None
-            self._wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-
-        address, events = self._buffers.popitem(last=False)
-        drops = self._drops.pop(address, None)
-
-        event_limit = max_events - 1 if drops is not None else max_events
-
-        if len(events) > event_limit:
-            self._buffers[address] = events[event_limit:]
-            events = events[:event_limit]
-
-        if drops is not None:
-            count, first_drop_at = drops
-            events.append(
-                BatchEvent(
-                    category="user",
-                    kind="info",
-                    timestamp=first_drop_at,
-                    message=(
-                        f"{count} event(s) dropped due to full "
-                        f"buffer (resumed at {_utc_now().isoformat()})"
-                    ),
-                    metadata={
-                        "dropped_count": count,
-                        "reason": "buffer_full",
-                    },
-                )
-            )
-
-        return address, events
-
-    def shutdown(self) -> None:
-        """Stop accepting new events and unblock any waiting ``pop()``."""
-        self._is_shutdown = True
-        self._wake.set()
-
-    def _record_drop(self, address: str, count: int) -> None:
-        prev_count, first_at = self._drops.get(address, (0, _utc_now()))
-        self._drops[address] = (prev_count + count, first_at)
+        super().__init__(per_agent_cap, drop_notice=_batch_event_drop_notice)
 
 
 def _build_message_event(

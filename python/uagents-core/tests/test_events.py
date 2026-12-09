@@ -22,6 +22,7 @@ from uagents_core.events import (
     _utc_now,
 )
 from uagents_core.identity import Identity
+from uagents_core.queue import FairBuffer
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +317,180 @@ class TestFairEventBuffer:
         assert buffer.is_shutdown is False
         buffer.shutdown()
         assert buffer.is_shutdown is True
+
+
+class TestFairBuffer:
+    @pytest.mark.asyncio
+    async def test_opaque_items_without_drop_notice(self):
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2)
+        assert buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}]) is True
+
+        result = await buffer.pop(10)
+        assert result is not None
+        address, items = result
+        assert address == "agent-a"
+        assert items == [{"id": 1}, {"id": 2}]
+
+
+class TestFairBufferHooks:
+    @pytest.mark.asyncio
+    async def test_on_overflow_receives_dropped_slice_on_partial_fit(self):
+        calls: list[tuple[str, list[dict]]] = []
+
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            calls.append((address, dropped))
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, on_overflow=on_overflow)
+        assert buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}]) is True
+
+        assert calls == [("agent-a", [{"id": 3}])]
+        assert buffer._buffers["agent-a"] == [{"id": 1}, {"id": 2}]
+        assert buffer._drops["agent-a"][0] == 1
+
+    @pytest.mark.asyncio
+    async def test_on_overflow_receives_all_items_when_buffer_full(self):
+        calls: list[list[dict]] = []
+
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            calls.append(dropped)
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, on_overflow=on_overflow)
+        buffer.push("agent-a", [{"id": 1}, {"id": 2}])
+        buffer.push("agent-a", [{"id": 3}, {"id": 4}])
+
+        assert calls == [[{"id": 3}, {"id": 4}]]
+
+    @pytest.mark.asyncio
+    async def test_on_overflow_not_called_when_items_fit(self):
+        calls: list[list[dict]] = []
+
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            calls.append(dropped)
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=3, on_overflow=on_overflow)
+        assert buffer.push("agent-a", [{"id": 1}]) is True
+        assert buffer.push("agent-a", [{"id": 2}, {"id": 3}]) is True
+
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_on_overflow_exception_does_not_propagate(self):
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            raise RuntimeError("hook failed")
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=1, on_overflow=on_overflow)
+        assert buffer.push("agent-a", [{"id": 1}, {"id": 2}]) is True
+
+        assert buffer._buffers["agent-a"] == [{"id": 1}]
+        assert buffer._drops["agent-a"][0] == 1
+
+    @pytest.mark.asyncio
+    async def test_on_overflow_repush_does_not_recurse(self):
+        calls: list[list[dict]] = []
+
+        def on_overflow(address: str, dropped: list[dict]) -> None:
+            calls.append(dropped)
+            buffer.push(address, dropped)  # contract-violating re-push
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, on_overflow=on_overflow)
+        assert buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}]) is True
+
+        # The hook fired once; its re-push recorded another drop but the
+        # guard suppressed the nested hook call.
+        assert calls == [[{"id": 3}]]
+        assert buffer._drops["agent-a"][0] == 2
+        assert buffer._buffers["agent-a"] == [{"id": 1}, {"id": 2}]
+
+    @pytest.mark.asyncio
+    async def test_drop_notice_returning_none_reserves_no_slot(self):
+        calls: list[tuple[str, int]] = []
+
+        def drop_notice(
+            address: str, count: int, first_drop_at: datetime
+        ) -> dict | None:
+            calls.append((address, count))
+            return None
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, drop_notice=drop_notice)
+        buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}])
+
+        result = await buffer.pop(2)
+        assert result is not None
+        _, items = result
+        assert items == [{"id": 1}, {"id": 2}]
+        assert calls == [("agent-a", 1)]
+
+        # The drop record is consumed: a later batch for the agent has no notice.
+        buffer.push("agent-a", [{"id": 4}])
+        result2 = await buffer.pop(2)
+        assert result2 is not None
+        assert result2[1] == [{"id": 4}]
+        assert calls == [("agent-a", 1)]
+
+    @pytest.mark.asyncio
+    async def test_drop_notice_item_caps_batch_and_goes_last(self):
+        def drop_notice(
+            address: str, count: int, first_drop_at: datetime
+        ) -> dict | None:
+            return {"id": "notice"}
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=3, drop_notice=drop_notice)
+        buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}])
+
+        result = await buffer.pop(2)
+        assert result is not None
+        _, items = result
+        assert items == [{"id": 1}, {"id": "notice"}]
+
+        # The truncated remainder stays queued for the agent.
+        result2 = await buffer.pop(2)
+        assert result2 is not None
+        assert result2[1] == [{"id": 2}, {"id": 3}]
+
+    @pytest.mark.asyncio
+    async def test_drop_notice_exception_returns_batch_without_notice(self):
+        def drop_notice(
+            address: str, count: int, first_drop_at: datetime
+        ) -> dict | None:
+            raise RuntimeError("hook failed")
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=1, drop_notice=drop_notice)
+        buffer.push("agent-a", [{"id": 1}, {"id": 2}])
+
+        result = await buffer.pop(10)
+        assert result is not None
+        assert result[1] == [{"id": 1}]
+
+    @pytest.mark.asyncio
+    async def test_drop_notice_receives_summed_episode_count(self):
+        counts: list[int] = []
+
+        def drop_notice(
+            address: str, count: int, first_drop_at: datetime
+        ) -> dict | None:
+            counts.append(count)
+            return None
+
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2, drop_notice=drop_notice)
+        buffer.push("agent-a", [{"id": 1}, {"id": 2}, {"id": 3}])  # 1 dropped
+        buffer.push("agent-a", [{"id": 4}, {"id": 5}])  # 2 more dropped
+
+        await buffer.pop(10)
+
+        assert counts == [3]
+
+
+class TestFairBufferBounds:
+    def test_per_agent_cap_below_one_raises(self):
+        with pytest.raises(ValueError):
+            FairBuffer(per_agent_cap=0)
+
+    @pytest.mark.asyncio
+    async def test_pop_max_items_below_one_raises(self):
+        buffer: FairBuffer[dict] = FairBuffer(per_agent_cap=2)
+        buffer.push("agent-a", [{"id": 1}])
+        with pytest.raises(ValueError):
+            await buffer.pop(0)
 
 
 # ---------------------------------------------------------------------------
