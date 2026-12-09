@@ -13,7 +13,6 @@ from uagents_core.events import (
     BatchEvent,
     EventIngestionOptions,
     EventsDispatcher,
-    FairBuffer,
     FairEventBuffer,
     MessageEventMetadata,
     PlatformMetadata,
@@ -23,6 +22,7 @@ from uagents_core.events import (
     _utc_now,
 )
 from uagents_core.identity import Identity
+from uagents_core.queue import FairBuffer
 
 
 # ---------------------------------------------------------------------------
