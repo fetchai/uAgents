@@ -18,37 +18,19 @@ from uagents import Context, Model
 from uagents.config import DEFAULT_ENVELOPE_TIMEOUT_SECONDS
 from uagents.context import ExternalContext
 from uagents.experimental.chat_agent.llm import LLM, LLMConfig
-from uagents.experimental.chat_agent.tools import AGENT_INFO_TOOL_NAME, Tool
+from uagents.experimental.chat_agent.prompts import (
+    AGENT_INFO_FINAL_SYSTEM_PROMPT,
+    FINAL_SYSTEM_PROMPT,
+)
+from uagents.experimental.chat_agent.tools import (
+    AGENT_INFO_TOOL_NAME,
+    REPLY_TOOL_NAME,
+    Tool,
+    ToolResult,
+)
 from uagents.protocol import Protocol
 
 NO_TOOL_RESPONSE = "Sorry, I couldn't answer that request."
-
-FINAL_SYSTEM_PROMPT = (
-    "You are generating the final reply after a tool has already been executed. "
-    "Your only job is to convert the provided information into a clear, plain, "
-    "user-facing response. "
-    "Do not call tools. "
-    "Do not try to retrieve, infer, or search for missing information. "
-    "Do not output XML, JSON, tags like <tool_call>, function calls, code, or "
-    "any structured markup. "
-    "Do not explain internal reasoning or mention tool execution unless it is "
-    "necessary for the answer. "
-    "Use only the information already provided in the messages you receive. "
-    "If the information is incomplete, still produce the best possible "
-    "plain-language response based only on what is available. "
-    "Only ask for clarification if a usable answer cannot be given from the "
-    "provided information. "
-    "Speak as this agent, not as the underlying model or provider. "
-    "Return only the final human-readable answer."
-)
-
-AGENT_INFO_FINAL_SYSTEM_PROMPT = (
-    "Respond naturally as the agent described by the AgentInfoResponse tool result. "
-    "Use its name, description, instructions, README, starter prompts, and capabilities "
-    "as context for your answer. You may use general knowledge that is consistent with "
-    "that context. Do not mention the tool or underlying LLM, and do not claim access "
-    "to tools or external actions that are not listed."
-)
 
 
 def build_llm_message_history(ctx: Context) -> list[dict[str, str]]:
@@ -178,6 +160,12 @@ class ChatProtocol(Protocol):
                 ctx.logger.warning("LLM returned a response without a tool call")
                 return await self.send_text(ctx, sender, NO_TOOL_RESPONSE)
 
+            if tool_name == REPLY_TOOL_NAME:
+                reply_text = str(arg_dict.get("text") or "").strip()
+                if not reply_text:
+                    return await self.send_text(ctx, sender, NO_TOOL_RESPONSE)
+                return await self.send_text(ctx, sender, reply_text)
+
             tool = self._tools.get(tool_name)
             if tool is None:
                 return await self.send_text(
@@ -199,6 +187,11 @@ class ChatProtocol(Protocol):
                     ),
                 )
 
+            if tool.working_notice:
+                # Long-running tools acknowledge before starting, so the user
+                # is not left waiting in silence for the handler to finish.
+                await self.send_text(ctx, sender, tool.working_notice)
+
             try:
                 result = await self.use_tool(tool, ctx, sender, parsed_msg)
             except Exception as err:
@@ -208,6 +201,19 @@ class ChatProtocol(Protocol):
                     sender,
                     "Sorry, I couldn't process your request. Please try again later.",
                 )
+
+            # A ToolResult with text is sent verbatim, skipping the final LLM
+            # call; otherwise the final call phrases the result.
+            if isinstance(result, ToolResult):
+                if result.text is not None:
+                    return await self.send_content(
+                        ctx, sender, result.text, result.content
+                    )
+                tool_result = [result.result]
+                extra_content = list(result.content)
+            else:
+                tool_result = result
+                extra_content = []
 
             final_system_prompt = (
                 AGENT_INFO_FINAL_SYSTEM_PROMPT
@@ -221,7 +227,7 @@ class ChatProtocol(Protocol):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": json.dumps(result),
+                    "content": json.dumps(tool_result),
                 },
             ]
 
@@ -229,11 +235,11 @@ class ChatProtocol(Protocol):
                 final_text = await self._llm.complete(followup_messages)
             except Exception as e:
                 ctx.logger.error(f"LLM failed after tool use: {e}")
-                return await self.send_text(
-                    ctx, sender, f"Sorry, I couldn't process that: {e}"
+                return await self.send_content(
+                    ctx, sender, f"Sorry, I couldn't process that: {e}", extra_content
                 )
 
-            return await self.send_text(ctx, sender, final_text)
+            return await self.send_content(ctx, sender, final_text, extra_content)
 
     async def send_text(
         self,
@@ -248,6 +254,18 @@ class ChatProtocol(Protocol):
             content.append(EndSessionContent(type="end-session"))
         return await ctx.send(recipient, ChatMessage(content=content))
 
+    async def send_content(
+        self,
+        ctx: Context,
+        recipient: str,
+        text: str,
+        content: list[AgentContent] | None = None,
+    ):
+        """Send one message combining phrased text with tool-attached content."""
+        items: list[AgentContent] = [TextContent(type="text", text=text)]
+        items.extend(content or [])
+        return await ctx.send(recipient, ChatMessage(content=items))
+
     async def use_tool(
         self,
         tool: Tool,
@@ -256,6 +274,19 @@ class ChatProtocol(Protocol):
         parsed_msg,
     ):
         tool_ctx = ToolContext(cast(ExternalContext, ctx), sender)
-        await tool.handler(tool_ctx, sender, parsed_msg)
+        if tool.handler is None:
+            # Unreachable for built-in tools (only the reply tool lacks a handler)
+            raise ValueError(f"Tool '{tool.name}' has no handler.")
+        handler_result = await tool.handler(tool_ctx, sender, parsed_msg)
+
+        # A ToolResult return takes precedence over captured messages.
+        if isinstance(handler_result, ToolResult):
+            if tool_ctx.captured_messages:
+                ctx.logger.warning(
+                    "Tool '%s' returned a ToolResult and also captured "
+                    "messages; the ToolResult takes precedence.",
+                    tool.name,
+                )
+            return handler_result
 
         return [m.model_dump() for m in tool_ctx.captured_messages]

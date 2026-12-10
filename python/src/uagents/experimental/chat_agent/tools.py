@@ -1,21 +1,49 @@
 from collections.abc import Callable
 from typing import Any
 
+from uagents_core.contrib.protocols.chat import AgentContent
 from uagents_core.models import ErrorMessage, Field, Model
 
 from uagents.protocol import Protocol
 
+REPLY_TOOL_NAME = "ConversationalReply"
+
+
+class ReplyToolRequest(Model):
+    """A conversational reply that requires no action."""
+
+    text: str = Field(..., description="The conversational reply to send to the user")
+
+
+class ToolResult(Model):
+    """Handler return value: what to send back and how to phrase it.
+
+    ``result`` feeds the final LLM call. ``text`` is used verbatim
+    and skips that call, for deterministic replies. ``content`` (for example
+    ``ResourceContent`` items) is appended to the final message alongside the
+    text.
+
+    Failure contract: raise (or return a ``text`` reply you phrased yourself)
+    when the action could not be performed — never return a successful-looking
+    ``result`` with thin context, because the phrasing LLM will fill the gaps
+    with invention rather than report the failure.
+    """
+
+    result: dict = Field(default_factory=dict, description="Machine-readable context")
+    text: str | None = Field(
+        default=None, description="Pre-phrased reply; sent verbatim when set"
+    )
+    content: list[AgentContent] = Field(
+        default_factory=list, description="Content items to attach to the reply"
+    )
+
+
 # Models that must never be exposed as LLM function tools (transport / system).
-_EXCLUDED_TOOL_MODELS: frozenset[type[Model]] = frozenset({ErrorMessage})
+_EXCLUDED_TOOL_MODELS: frozenset[type[Model]] = frozenset(
+    {ErrorMessage, ReplyToolRequest, ToolResult}
+)
 
 AGENT_INFO_TOOL_NAME = "AgentInfoRequest"
-AGENT_INFO_TOOL_DESCRIPTION = (
-    "Use this for greetings, introductions, and questions about who this agent "
-    "is or what it can help with. Returns the agent's name, description, "
-    "instructions, README, starter prompts, and capabilities (including each "
-    "tool's arguments and reply schemas). Do not use this for requests that "
-    "match another tool."
-)
 
 
 class AgentInfoRequest(Model):
@@ -52,14 +80,16 @@ class Tool:
         name: str,
         description: str,
         model_cls: type[Model],
-        handler: Callable[..., Any],
+        handler: Callable[..., Any] | None,
         returns: list[dict] | None = None,
+        working_notice: str | None = None,
     ):
         self.name = name
         self.description = description
         self.model_cls = model_cls
         self.handler = handler
         self.returns = returns or []
+        self.working_notice = working_notice
 
     def tool_spec(self) -> dict[str, Any]:
         schema = self.model_cls.schema()

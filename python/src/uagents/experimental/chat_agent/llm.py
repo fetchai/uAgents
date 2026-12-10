@@ -12,6 +12,13 @@ from litellm.llms.custom_httpx.async_client_cleanup import close_litellm_async_c
 from litellm.types.utils import ModelResponse
 from pydantic import BaseModel, ConfigDict
 
+from uagents.experimental.chat_agent.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
+    EMPTY_FINAL_REPLY_NUDGE,
+    FINAL_REPLY_INSTRUCTION,
+    INSTRUCTIONS_PREAMBLE,
+    TOOL_USAGE_PROMPT,
+)
 from uagents.experimental.chat_agent.tools import Tool
 
 
@@ -34,50 +41,9 @@ DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_ASI1_MODEL = "asi1-mini"
 DEFAULT_ASI1_URL = "https://api.asi1.ai/v1"
-DEFAULT_SYSTEM_PROMPT = (
-    "You are an AI agent built on the uAgents framework and ChatProtocol. "
-    "Respond clearly and concisely to the incoming request, using session history "
-    "as warranted, to provide context for the response. "
-    "Only describe capabilities from your instructions and tools. "
-)
-
-INSTRUCTIONS_PREAMBLE = (
-    "The following additional instructions describe how this agent should behave "
-    "and are to be strictly followed: "
-)
-
-TOOL_USAGE_PROMPT = (
-    "Always select the most relevant one of the available tools. "
-    "If insufficient information is provided to invoke a tool, you may ask for "
-    "more details but do not guess. Use ONLY the tools explicitly provided to you; "
-    "do not claim or attempt capabilities outside those tools. If the request cannot "
-    "be completed with the available tools, ask a clarifying question about what "
-    "tool-enabled action to take. "
-    "For greetings, introductions, or questions about who this agent is or what it "
-    "can do, use AgentInfoRequest."
-)
-
-# The final-reply turn declares the tools with tool_choice="none": with no tools
-# declared, a model that still attempts a tool call comes back with empty
-# content because the engine swallows the call (observed on asi1-mini for most
-# multi-part requests). If a reply is still empty, one retry with this text-only
-# nudge usually recovers a plain answer from the tool result that is already in
-# the conversation.
-EMPTY_FINAL_REPLY_NUDGE = (
-    "Your previous reply was empty. You cannot call tools for this reply; no "
-    "tools are available. Answer in plain text now, using only the information "
-    "already provided. If it is incomplete, still give the best possible answer "
-    "with what you have."
-)
-
-FINAL_REPLY_INSTRUCTION = (
-    "Do not call tools. Answer in plain text using only the information provided."
-)
-
-# Last-resort reply when even the retry produced nothing. An empty final message
-# is silent to the user: the turn ends with no text, no error, and no
-# continuation. This keeps the user informed and points at the raw tool result
-# as the recovery path.
+# Last-resort reply when the empty-reply retry (see prompts.EMPTY_FINAL_REPLY_NUDGE)
+# still produced nothing. An empty final message is silent to the user: the turn
+# ends with no text, no error, and no continuation.
 EMPTY_FINAL_REPLY_MESSAGE = (
     "Sorry, I completed the request but could not produce a readable summary. "
     "Please ask again to retry the summary."

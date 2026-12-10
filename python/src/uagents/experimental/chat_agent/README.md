@@ -3,8 +3,45 @@
 `ChatAgent` is a thin wrapper around `Agent` that:
 - Plugs in an LLM (ASI1, OpenAI, Anthropic, …)
 - Exposes your protocol handlers as **tools**
-- Always includes an `AgentInfoRequest` tool (name, description, instructions, capabilities) for greetings and “who are you?” questions
+- Always includes an `AgentInfoRequest` tool (name, description, instructions, capabilities) for “who are you?” questions
+- Always includes a `ConversationalReply` tool, so conversational messages are answered through a declared tool call instead of a canned refusal — a response with no tool call at all is still refused, so the model can never improvise an answer
 - Keeps **message history** by default for multi-turn chat
+
+Every turn should include a tool call: actions go to their action tools, conversation
+goes to `ConversationalReply`. Handlers can return a **`ToolResult`** — `result` is phrased
+into a reply by the LLM (default), `text` is sent verbatim with no LLM pass
+(deterministic replies and failures), and `content` (e.g. `ResourceContent`)
+is attached to the final message. Long-running tools can set
+`working_notice` to acknowledge the user before the handler starts.
+
+### Direct tool registration
+
+Tools normally come from included protocols, but `agent.add_tool(tool)`
+registers one directly.
+
+```python
+from uagents.experimental.chat_agent import ChatAgent, ToolResult
+from uagents.experimental.chat_agent.tools import Tool
+
+agent = ChatAgent(name="Painter", instructions="…")
+
+async def draw(ctx, sender, msg):
+    ...  # generate the image, upload it as an asset
+    return ToolResult(content=[resource])
+
+agent.add_tool(
+    Tool(
+        name="DrawPicture",
+        description="Generate a picture from a description.",
+        model_cls=DrawPicture,          # any Model subclass
+        handler=draw,
+        working_notice="Generating, this can take up to a minute…",
+    )
+)
+```
+
+Reserved names: `ConversationalReply` and `AgentInfoRequest` raise
+`ValueError` from both `include()` and `add_tool()`.
 
 ---
 
