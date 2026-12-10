@@ -2,19 +2,30 @@ from uagents_core.registration import AgentProfile
 
 from uagents import Agent, Context
 from uagents.experimental.chat_agent.llm import LLMConfig, LLMParams
+from uagents.experimental.chat_agent.prompts import (
+    AGENT_INFO_TOOL_DESCRIPTION,
+    REPLY_TOOL_DESCRIPTION,
+)
 from uagents.experimental.chat_agent.protocol import ChatProtocol
 from uagents.experimental.chat_agent.tools import (
-    AGENT_INFO_TOOL_DESCRIPTION,
     AGENT_INFO_TOOL_NAME,
+    REPLY_TOOL_NAME,
     AgentInfoRequest,
     AgentInfoResponse,
     AgentToolInfo,
+    ReplyToolRequest,
     Tool,
+    ToolResult,
     extract_tools_from_protocol,
 )
 from uagents.protocol import Protocol
 
-__all__ = ["ChatAgent", "LLMConfig", "LLMParams"]
+__all__ = [
+    "ChatAgent",
+    "LLMConfig",
+    "LLMParams",
+    "ToolResult",
+]
 
 MAX_AGENT_INFO_README_LENGTH = 4000
 
@@ -42,6 +53,16 @@ class ChatAgent(Agent):
 
         self._tools: dict[str, Tool] = {}
         self._register_agent_info_tool()
+
+        # ConversationalReply is always registered: every turn is a tool call,
+        # and conversational replies are a tool like any other. Actions still
+        # require their action tools, and a no-tool-call response is refused.
+        self._tools[REPLY_TOOL_NAME] = Tool(
+            name=REPLY_TOOL_NAME,
+            description=REPLY_TOOL_DESCRIPTION,
+            model_cls=ReplyToolRequest,
+            handler=None,
+        )
 
         self._chat_proto = ChatProtocol(
             llm_config=llm_config or LLMConfig.asi1(),
@@ -94,10 +115,27 @@ class ChatAgent(Agent):
     def include(self, protocol: Protocol, publish_manifest: bool = True):
         new_tools = extract_tools_from_protocol(protocol)
         for tool in new_tools:
-            if tool.name == AGENT_INFO_TOOL_NAME:
-                raise ValueError(f"'{AGENT_INFO_TOOL_NAME}' is reserved by ChatAgent.")
+            if tool.name in (AGENT_INFO_TOOL_NAME, REPLY_TOOL_NAME):
+                raise ValueError(
+                    f"'{tool.name}' is reserved by ChatAgent. "
+                    "Rename your model to expose it as a tool."
+                )
 
         super().include(protocol, publish_manifest=publish_manifest)
 
         for tool in new_tools:
             self._tools[tool.name] = tool
+
+    def add_tool(self, tool: Tool):
+        """Register a tool directly, without a protocol.
+
+        Use this for tools that need what protocol extraction cannot express:
+        a ``working_notice``, an explicit name or description, or a handler
+        with no protocol ceremony. Tools must be added before the agent runs.
+        """
+        if tool.name in (AGENT_INFO_TOOL_NAME, REPLY_TOOL_NAME):
+            raise ValueError(
+                f"'{tool.name}' is reserved by ChatAgent. "
+                "Rename your model to expose it as a tool."
+            )
+        self._tools[tool.name] = tool
