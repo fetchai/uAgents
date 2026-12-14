@@ -54,9 +54,6 @@ class ChatAgent(Agent):
         self._tools: dict[str, Tool] = {}
         self._register_agent_info_tool()
 
-        # ConversationalReply is always registered: every turn is a tool call,
-        # and conversational replies are a tool like any other. Actions still
-        # require their action tools, and a no-tool-call response is refused.
         self._tools[REPLY_TOOL_NAME] = Tool(
             name=REPLY_TOOL_NAME,
             description=REPLY_TOOL_DESCRIPTION,
