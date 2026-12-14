@@ -306,14 +306,20 @@ def _reply_named_reply() -> type:
 
 
 class ReservedNameTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _agent(name: str) -> ChatAgent:
+        # An explicit stub config: the default LLMConfig.asi1() reads
+        # ASI1_API_KEY from the environment, which CI does not set.
+        return ChatAgent(name=name, llm_config=_config())
+
     async def test_reply_is_always_registered(self):
-        agent = ChatAgent(name="always-reply")
+        agent = self._agent("always-reply")
 
         self.assertIn(REPLY_TOOL_NAME, agent._tools)
         self.assertIn("AgentInfoRequest", agent._tools)
 
     async def test_including_a_protocol_model_named_reply_raises(self):
-        agent = ChatAgent(name="reserved")
+        agent = self._agent("reserved")
         proto = Protocol(name="P", version="0.1.0")
 
         @proto.on_message(_reply_named_reply())
@@ -324,7 +330,7 @@ class ReservedNameTests(unittest.IsolatedAsyncioTestCase):
             agent.include(proto)
 
     async def test_add_tool_registers_a_direct_tool(self):
-        agent = ChatAgent(name="direct")
+        agent = self._agent("direct")
 
         async def handle_status(ctx, sender, msg):
             return ToolResult(text="ok")
@@ -343,7 +349,7 @@ class ReservedNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent._tools["GetStatus"].working_notice, "checking…")
 
     async def test_add_tool_rejects_reserved_names(self):
-        agent = ChatAgent(name="direct-reserved")
+        agent = self._agent("direct-reserved")
 
         with self.assertRaises(ValueError):
             agent.add_tool(
