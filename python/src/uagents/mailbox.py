@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from secrets import token_bytes
 
 import aiohttp
@@ -23,6 +23,8 @@ from uagents.dispatch import dispatcher
 from uagents.utils import get_logger
 
 logger = get_logger("mailbox")
+
+ATTESTATION_CLOCK_SKEW_TOLERANCE_SECONDS = 60
 
 
 class AgentverseConnectRequest(Model):
@@ -320,15 +322,17 @@ class MailboxClient:
         """
         Creates and returns an attestation for the mailbox server.
         """
+        skew_tolerance = ATTESTATION_CLOCK_SKEW_TOLERANCE_SECONDS
         if (
             self._attestation is None
-            or self._attestation_expiry - datetime.now(timezone.utc).timestamp() < 10
+            or self._attestation_expiry - datetime.now(timezone.utc).timestamp()
+            < skew_tolerance
         ):
             now = datetime.now(timezone.utc)
             self._attestation = compute_attestation(
                 identity=self._identity,
-                validity_start=now,
-                validity_secs=self._attestation_validity_secs,
+                validity_start=now - timedelta(seconds=skew_tolerance),
+                validity_secs=self._attestation_validity_secs + skew_tolerance,
                 nonce=token_bytes(nbytes=32),
             )
             self._attestation_expiry = (
