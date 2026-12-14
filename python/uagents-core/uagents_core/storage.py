@@ -1,4 +1,5 @@
 import base64
+import os
 import struct
 from datetime import datetime
 from secrets import token_bytes
@@ -44,7 +45,11 @@ class ExternalStorage:
             raise ValueError(
                 "Either an identity or an API token must be provided for authentication"
             )
-        self.storage_url = storage_url or AgentverseConfig().storage_api
+        self.storage_url = (
+            storage_url
+            or os.environ.get("STORAGE_API_URL")
+            or AgentverseConfig().storage_api
+        )
 
     def _make_attestation(self) -> str:
         nonce = token_bytes(32)
@@ -113,8 +118,7 @@ class ExternalStorage:
         mime_type: str = "text/plain",
         lifetime_hours: int = 24,
     ) -> str:
-        if not self.api_token:
-            raise RuntimeError("API token required to create assets")
+        # Works with an agent identity attestation or an API token.
         url = f"{self.storage_url}/assets/"
         headers = self._get_auth_header()
         headers["Content-Type"] = "application/json"
@@ -141,8 +145,7 @@ class ExternalStorage:
     def set_permissions(
         self, asset_id: str, agent_address: str, read: bool = True, write: bool = True
     ) -> dict:
-        if not self.api_token:
-            raise RuntimeError("API token required to set permissions")
+        # Works with an agent identity attestation or an API token.
         url = f"{self.storage_url}/assets/{asset_id}/permissions/"
         headers = self._get_auth_header()
         headers["Content-Type"] = "application/json"
