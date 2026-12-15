@@ -39,7 +39,7 @@ logging.getLogger("LiteLLM").setLevel(logging.ERROR)
 
 DEFAULT_TEMPERATURE = 0.0
 DEFAULT_MAX_TOKENS = 1024
-DEFAULT_ASI1_MODEL = "asi1-mini"
+DEFAULT_ASI1_MODEL = "asi1"
 DEFAULT_ASI1_URL = "https://api.asi1.ai/v1"
 # Last-resort reply when the empty-reply retry (see prompts.EMPTY_FINAL_REPLY_NUDGE)
 # still produced nothing. An empty final message is silent to the user: the turn

@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from typing import Any
 
+from pydantic.v1 import StrictStr
 from uagents_core.contrib.protocols.chat import AgentContent
 from uagents_core.models import ErrorMessage, Field, Model
 
@@ -12,7 +13,9 @@ REPLY_TOOL_NAME = "ConversationalReply"
 class ReplyToolRequest(Model):
     """A conversational reply that requires no action."""
 
-    text: str = Field(..., description="The conversational reply to send to the user")
+    text: StrictStr = Field(
+        ..., description="The conversational reply to send to the user"
+    )
 
 
 class ToolResult(Model):

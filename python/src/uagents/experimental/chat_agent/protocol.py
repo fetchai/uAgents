@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from typing import cast
 
 from pydantic.v1 import ValidationError
+from pydantic.v1.json import pydantic_encoder
 from uagents_core.contrib.protocols.chat import (
     AgentContent,
     ChatAcknowledgement,
@@ -25,6 +26,7 @@ from uagents.experimental.chat_agent.prompts import (
 from uagents.experimental.chat_agent.tools import (
     AGENT_INFO_TOOL_NAME,
     REPLY_TOOL_NAME,
+    ReplyToolRequest,
     Tool,
     ToolResult,
 )
@@ -161,10 +163,13 @@ class ChatProtocol(Protocol):
                 return await self.send_text(ctx, sender, NO_TOOL_RESPONSE)
 
             if tool_name == REPLY_TOOL_NAME:
-                reply_text = str(arg_dict.get("text") or "").strip()
-                if not reply_text:
+                if not isinstance(arg_dict, dict):
                     return await self.send_text(ctx, sender, NO_TOOL_RESPONSE)
-                return await self.send_text(ctx, sender, reply_text)
+                try:
+                    reply_text = ReplyToolRequest.model_validate(arg_dict).text.strip()
+                except ValidationError:
+                    return await self.send_text(ctx, sender, NO_TOOL_RESPONSE)
+                return await self.send_text(ctx, sender, reply_text or NO_TOOL_RESPONSE)
 
             tool = self._tools.get(tool_name)
             if tool is None:
@@ -220,6 +225,29 @@ class ChatProtocol(Protocol):
                 if tool_name == AGENT_INFO_TOOL_NAME
                 else FINAL_SYSTEM_PROMPT
             )
+            try:
+                result_json = json.dumps(
+                    {
+                        "executed_tool": tool_name,
+                        "result": tool_result,
+                        "resource_count": sum(
+                            item.type == "resource" for item in extra_content
+                        ),
+                    },
+                    default=pydantic_encoder,
+                )
+            except (TypeError, ValueError):
+                return await self.send_content(
+                    ctx,
+                    sender,
+                    "The tool ran, but I could not summarize its result.",
+                    extra_content,
+                )
+            final_system_prompt += (
+                " The tool result records the ONLY tool executed this turn. Report only "
+                "its outcome. If the user requested another action, say it remains undone. "
+                "A resource_count of zero means no image or file was attached."
+            )
             followup_messages = [
                 {"role": "system", "content": final_system_prompt},
                 msg_dict,
@@ -227,7 +255,7 @@ class ChatProtocol(Protocol):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": json.dumps(tool_result),
+                    "content": result_json,
                 },
             ]
 

@@ -14,6 +14,7 @@ tests pin the contract between handler return values and outgoing messages:
 """
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,7 +33,7 @@ from uagents_core.contrib.protocols.chat import (
 from uagents import Model, Protocol
 from uagents.experimental.chat_agent import ChatAgent
 from uagents.experimental.chat_agent.llm import LLMConfig, LLMParams
-from uagents.experimental.chat_agent.protocol import ChatProtocol
+from uagents.experimental.chat_agent.protocol import NO_TOOL_RESPONSE, ChatProtocol
 from uagents.experimental.chat_agent.tools import (
     REPLY_TOOL_NAME,
     Tool,
@@ -92,7 +93,7 @@ class _Message:
         }
 
 
-def _decision_response(tool_name: str, args: dict) -> SimpleNamespace:
+def _decision_response(tool_name: str, args: dict | list) -> SimpleNamespace:
     return SimpleNamespace(
         choices=[
             SimpleNamespace(
@@ -192,21 +193,28 @@ class ChatFlowTests(unittest.IsolatedAsyncioTestCase):
         )
 
         async def handler(tool_ctx, sender, msg):
-            return ToolResult(result={"id": "a1"}, content=[resource])
+            return ToolResult(result={"id": resource.resource_id}, content=[resource])
 
         proto = self._protocol({"GeneratePicture": _picture_tool(handler)})
         ctx = self._ctx()
         decision = _decision_response("GeneratePicture", {"description": "a goat"})
 
-        async def fake_completion(*args, **kwargs):
-            return _final_response("Here is your goat!")
-
         with patch(
             "uagents.experimental.chat_agent.llm.acompletion",
             side_effect=[decision, _final_response("Here is your goat!")],
-        ):
+        ) as completion:
             await self._run(proto, ctx, "make me a goat")
 
+        messages = completion.await_args.kwargs["messages"]
+        tool_message = next(msg for msg in messages if msg["role"] == "tool")
+        self.assertEqual(
+            json.loads(tool_message["content"]),
+            {
+                "executed_tool": "GeneratePicture",
+                "result": [{"id": str(resource.resource_id)}],
+                "resource_count": 1,
+            },
+        )
         last_msg = ctx.sent[-1][1]
         self.assertEqual(
             [item.text for item in last_msg.content if isinstance(item, TextContent)],
@@ -251,6 +259,20 @@ class ChatFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._texts(ctx), ["Goats have 4 legs."])
         self.assertEqual(mocked.await_count, 1)
+
+    async def test_invalid_reply_arguments_get_a_fallback(self):
+        proto = self._protocol({})
+        for args in ([], {"text": {"value": "hello"}}, {"text": " "}):
+            with (
+                self.subTest(args=args),
+                patch(
+                    "uagents.experimental.chat_agent.llm.acompletion",
+                    return_value=_decision_response(REPLY_TOOL_NAME, args),
+                ),
+            ):
+                ctx = self._ctx()
+                await self._run(proto, ctx, "hello")
+                self.assertEqual(self._texts(ctx), [NO_TOOL_RESPONSE])
 
     async def test_working_notice_sent_before_handler(self):
         seen: list[str] = []
@@ -311,6 +333,12 @@ class ReservedNameTests(unittest.IsolatedAsyncioTestCase):
         # An explicit stub config: the default LLMConfig.asi1() reads
         # ASI1_API_KEY from the environment, which CI does not set.
         return ChatAgent(name=name, llm_config=_config())
+
+    async def test_default_model_and_explicit_mini_override(self):
+        with patch.dict(os.environ, {"ASI1_API_KEY": "test-key"}):
+            agent = ChatAgent(name="default-model")
+            self.assertEqual(agent._chat_proto._llm._config.model, "asi1")
+            self.assertEqual(LLMConfig.asi1(model="asi1-mini").model, "asi1-mini")
 
     async def test_reply_is_always_registered(self):
         agent = self._agent("always-reply")

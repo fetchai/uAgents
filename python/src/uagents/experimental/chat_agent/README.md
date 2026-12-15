@@ -104,7 +104,8 @@ LLM behavior is configured via LLMParams and LLMConfig:
 ```python
 from uagents.experimental.chat_agent import ChatAgent, LLMParams, LLMConfig
 
-asione_config = LLMConfig.asi1() # default
+asione_config = LLMConfig.asi1()  # ChatAgent defaults to asi1
+mini_config = LLMConfig.asi1(model="asi1-mini")
 
 openai_config = LLMConfig(
     provider="openai",
