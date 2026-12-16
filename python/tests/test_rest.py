@@ -498,7 +498,9 @@ async def test_rest_get_with_allowed_networks_allows_non_local_client():
 
 @pytest.mark.order(11)
 async def test_rest_post_with_allowed_networks_allows_non_local_client():
-    @agent.on_rest_post("/post-allowed", Request, Response, allowed_networks=ALL_NETWORKS)
+    @agent.on_rest_post(
+        "/post-allowed", Request, Response, allowed_networks=ALL_NETWORKS
+    )
     async def _(_ctx: Context, req: Request):
         return Response(text=f"Received: {req.text}")
 
@@ -718,9 +720,7 @@ async def test_rest_bureau_mixed_visibility_same_route():
                 "method": "GET",
                 "path": "/mixed-visibility",
                 "client": ("203.0.113.10", 1234),
-                "headers": [
-                    (b"x-uagents-address", private_agent.address.encode())
-                ],
+                "headers": [(b"x-uagents-address", private_agent.address.encode())],
             },
             receive=None,
             send=mock_send,
@@ -748,9 +748,7 @@ async def test_rest_bureau_mixed_visibility_same_route():
                 "method": "GET",
                 "path": "/mixed-visibility",
                 "client": ("203.0.113.10", 1234),
-                "headers": [
-                    (b"x-uagents-address", public_agent.address.encode())
-                ],
+                "headers": [(b"x-uagents-address", public_agent.address.encode())],
             },
             receive=None,
             send=mock_send,
