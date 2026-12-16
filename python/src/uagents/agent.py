@@ -508,9 +508,7 @@ class Agent(Sink):
         # define default rest message handlers if agent inspector is enabled
         if enable_agent_inspector:
 
-            @self.on_rest_get(
-                "/agent_info", AgentInfo, allowed_networks=ALL_NETWORKS
-            )  # type: ignore
+            @self.on_rest_get("/agent_info", AgentInfo, allowed_networks=ALL_NETWORKS)  # type: ignore
             async def _handle_get_info(_ctx: Context) -> AgentInfo:
                 return AgentInfo(
                     address=self.address,
