@@ -204,7 +204,7 @@ def __init__(name: str | None = None,
              mark_inactive_on_shutdown: bool = True,
              report_events: bool = True,
              host: str = HOST,
-             forwarded_allow_ips: str | None = None)
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize an Agent instance.
@@ -248,10 +248,12 @@ Initialize an Agent instance.
 - `host` _str_ - The host address the agent's server binds to. Defaults to all
   interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local loopback
   connections.
-- `forwarded_allow_ips` _str | None_ - Comma-separated list of proxy IP
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
   addresses whose X-Forwarded-For headers are trusted when deriving
-  the client address. Defaults to the loopback addresses only.
-  Set this only when the agent runs behind a trusted reverse proxy.
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 
@@ -646,7 +648,9 @@ Decorator to register an event handler for a specific event type.
 
 #### on_rest_get
 ```python
-def on_rest_get(endpoint: str, response: type[Model], public: bool = False)
+def on_rest_get(endpoint: str,
+                response: type[Model],
+                allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a GET REST endpoint.
@@ -655,8 +659,10 @@ Add a handler for a GET REST endpoint.
 
 - `endpoint` _str_ - The path of the endpoint.
 - `response` _type[Model]_ - The model defining the response schema.
-- `public` _bool_ - Whether the endpoint is accessible to non-loopback
-  clients. Defaults to False, meaning the endpoint can only be
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
   reached from the local machine.
 
 
@@ -666,7 +672,7 @@ Add a handler for a GET REST endpoint.
 def on_rest_post(endpoint: str,
                  request: type[Model],
                  response: type[Model],
-                 public: bool = False)
+                 allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a POST REST endpoint.
@@ -676,8 +682,10 @@ Add a handler for a POST REST endpoint.
 - `endpoint` _str_ - The path of the endpoint.
 - `request` _type[Model]_ - The model defining the request schema.
 - `response` _type[Model]_ - The model defining the response schema.
-- `public` _bool_ - Whether the endpoint is accessible to non-loopback
-  clients. Defaults to False, meaning the endpoint can only be
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
   reached from the local machine.
 
 
@@ -891,7 +899,7 @@ def __init__(agents: list[Agent] | None = None,
              log_level: int | str = logging.INFO,
              shutdown_timeout: int = 60,
              host: str = HOST,
-             forwarded_allow_ips: str | None = None)
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize a Bureau instance.
@@ -913,10 +921,12 @@ Initialize a Bureau instance.
 - `host` _str_ - The host address the bureau's server binds to. Defaults to
   all interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
   loopback connections.
-- `forwarded_allow_ips` _str | None_ - Comma-separated list of proxy IP
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
   addresses whose X-Forwarded-For headers are trusted when deriving
-  the client address. Defaults to the loopback addresses only.
-  Set this only when the agent runs behind a trusted reverse proxy.
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 

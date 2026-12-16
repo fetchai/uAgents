@@ -29,6 +29,16 @@ from uagents.utils import get_logger
 
 HOST = "0.0.0.0"
 
+# Proxy addresses whose X-Forwarded-For headers are trusted when deriving the
+# client address. Passing this explicitly to uvicorn overrides its
+# FORWARDED_ALLOW_IPS environment variable.
+FORWARDED_ALLOW_IPS = "127.0.0.1,::1"
+
+# Common network presets for REST endpoint access control. Loopback clients
+# can always reach every endpoint, regardless of these presets.
+ALL_NETWORKS = ["0.0.0.0/0", "::/0"]  # any client
+DOCKER_NETWORKS = ["172.16.0.0/12"]  # default docker bridge networks
+
 RESERVED_ENDPOINTS = ["/submit", "/messages", "/agent_info", "/connect", "/disconnect"]
 
 
@@ -48,6 +58,42 @@ def _is_local_client(client: tuple[str, int] | None) -> bool:
         return ipaddress.ip_address(client[0]).is_loopback
     except ValueError:
         return False
+
+
+def _is_client_allowed(
+    client: tuple[str, int] | None, allowed_networks: list[str] | None
+) -> bool:
+    """Check whether an ASGI client address may access a REST endpoint.
+
+    Loopback clients are always allowed. Any other client is allowed only if
+    its address falls within one of the endpoint's allowed networks.
+
+    Args:
+        client (tuple[str, int] | None): The client address tuple from the ASGI
+            scope, or None if the server did not provide one.
+        allowed_networks (list[str] | None): The networks (in CIDR notation or
+            as single IP addresses) the endpoint is accessible from, on top of
+            loopback. None means loopback only.
+
+    Returns:
+        bool: True if the client may access the endpoint.
+    """
+    if _is_local_client(client):
+        return True
+    if client is None or not allowed_networks:
+        return False
+    try:
+        address = ipaddress.ip_address(client[0])
+    except ValueError:
+        return False
+    for network in allowed_networks:
+        try:
+            if address in ipaddress.ip_network(network):
+                return True
+        except ValueError:
+            # malformed networks are never matched: fail closed
+            continue
+    return False
 
 
 class RequestBodyTooLargeError(Exception):
@@ -90,7 +136,7 @@ class ASGIServer:
         logger: Logger | None = None,
         max_body_size: int | None = None,
         host: str = HOST,
-        forwarded_allow_ips: str | None = None,
+        forwarded_allow_ips: str = FORWARDED_ALLOW_IPS,
     ):
         """
         Initialize the ASGI server.
@@ -107,10 +153,12 @@ class ASGIServer:
             host (str): The host address to bind the server to. Defaults to all
                 interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
                 loopback connections.
-            forwarded_allow_ips (str | None): Comma-separated list of proxy IP
+            forwarded_allow_ips (str): Comma-separated list of proxy IP
                 addresses whose X-Forwarded-For headers are trusted when deriving
-                the client address. Defaults to the loopback addresses only.
-                Set this only when the agent runs behind a trusted reverse proxy.
+                the client address. Defaults to the loopback addresses only
+                ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+                FORWARDED_ALLOW_IPS environment variable. Set this only when
+                the agent runs behind a trusted reverse proxy.
         """
         self._port = int(port)
         self._loop = loop
@@ -138,7 +186,7 @@ class ASGIServer:
         endpoint: str,
         request: type[Model] | None,
         response: type[Model | BaseModel],
-        public: bool = False,
+        allowed_networks: list[str] | None = None,
     ):
         """Add a REST endpoint to the server.
 
@@ -148,15 +196,17 @@ class ASGIServer:
             endpoint (str): The path of the endpoint.
             request (type[Model] | None): The request model of the endpoint.
             response (type[Model | BaseModel]): The response model of the endpoint.
-            public (bool): Whether the endpoint is accessible from non-loopback
-                clients. Defaults to False, meaning only local clients can reach it.
+            allowed_networks (list[str] | None): Additional networks (in CIDR
+                notation or as single IP addresses) whose clients may access the
+                endpoint, on top of loopback clients, which are always allowed.
+                Defaults to None, meaning only local clients can reach it.
         """
         self._rest_handler_map[(address, method, endpoint)] = RestHandlerDetails(
             method=method,
             endpoint=endpoint,
             request_model=request,
             response_model=response,
-            public=public,
+            allowed_networks=allowed_networks,
         )
 
     def has_rest_endpoint(self, method: RestMethod, endpoint: str) -> bool:
@@ -273,6 +323,7 @@ class ASGIServer:
         self,
         headers: CaseInsensitiveDict,
         handlers: dict[str, RestHandlerDetails],
+        client: tuple[str, int] | None,
         send,
         receive,
     ):
@@ -306,6 +357,14 @@ class ASGIServer:
         if not rest_handler:
             await self._asgi_send(
                 send=send, status_code=404, body={"error": "not found"}
+            )
+            return
+
+        # endpoints are only accessible to loopback clients
+        # unless access for additional networks was explicitly registered
+        if not _is_client_allowed(client, rest_handler.allowed_networks):
+            await self._asgi_send(
+                send=send, status_code=403, body={"error": "forbidden"}
             )
             return
 
@@ -382,16 +441,11 @@ class ASGIServer:
             method=request_method, endpoint=request_path
         )
         if handlers:
-            # endpoints are only accessible from non-loopback clients when
-            # explicitly registered as public
-            if not any(handler.public for handler in handlers.values()) and not (
-                _is_local_client(scope.get("client"))
-            ):
-                await self._asgi_send(
-                    send=send, status_code=403, body={"error": "forbidden"}
-                )
-                return
-            await self._handle_rest(headers, handlers, send, receive)
+            # access control is enforced per destination agent once the
+            # handler has been resolved
+            await self._handle_rest(
+                headers, handlers, scope.get("client"), send, receive
+            )
             return
 
         # check if the request is for agent communication and reject if not

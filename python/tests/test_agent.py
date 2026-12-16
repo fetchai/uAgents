@@ -42,7 +42,8 @@ class TestAgent(unittest.TestCase):
 
     def test_agent_host_binding(self):
         self.assertEqual(alice._server._host, "0.0.0.0")
-        self.assertIsNone(alice._server._forwarded_allow_ips)
+        # forwarded headers are only trusted from loopback proxies by default
+        self.assertEqual(alice._server._forwarded_allow_ips, "127.0.0.1,::1")
         local_agent = Agent(
             name="local", enable_agent_inspector=False, host="127.0.0.1"
         )
@@ -126,18 +127,20 @@ class TestAgent(unittest.TestCase):
         self.assertEqual(handler.method, "GET")
         self.assertIsNone(handler.request_model)
         self.assertEqual(handler.response_model, Response)
-        self.assertFalse(handler.public)
+        self.assertIsNone(handler.allowed_networks)
 
-    def test_agent_on_rest_get_public(self):
-        @self.agent.on_rest_get("/get-public", Response, public=True)
+    def test_agent_on_rest_get_allowed_networks(self):
+        @self.agent.on_rest_get(
+            "/get-allowed-networks", Response, allowed_networks=["10.0.0.0/8"]
+        )
         def _(_ctx: Context):
             return {}
 
         handler = self.agent._server._rest_handler_map[
-            (self.agent.address, "GET", "/get-public")
+            (self.agent.address, "GET", "/get-allowed-networks")
         ]
         self.assertTrue(isinstance(handler, RestHandlerDetails))
-        self.assertTrue(handler.public)
+        self.assertEqual(handler.allowed_networks, ["10.0.0.0/8"])
 
     def test_agent_on_rest_post(self):
         @self.agent.on_rest_post("/post", Message, Response)
@@ -155,15 +158,30 @@ class TestAgent(unittest.TestCase):
         self.assertEqual(handler.method, "POST")
         self.assertEqual(handler.request_model, Message)
         self.assertEqual(handler.response_model, Response)
-        self.assertFalse(handler.public)
+        self.assertIsNone(handler.allowed_networks)
 
-    def test_agent_on_rest_post_public(self):
-        @self.agent.on_rest_post("/post-public", Message, Response, public=True)
+    def test_agent_on_rest_post_allowed_networks(self):
+        @self.agent.on_rest_post(
+            "/post-allowed-networks", Message, Response, allowed_networks=["10.0.0.0/8"]
+        )
         def _(_ctx: Context, _req: Message):
             return Response(response="test")
 
         handler = self.agent._server._rest_handler_map[
-            (self.agent.address, "POST", "/post-public")
+            (self.agent.address, "POST", "/post-allowed-networks")
         ]
         self.assertTrue(isinstance(handler, RestHandlerDetails))
-        self.assertTrue(handler.public)
+        self.assertEqual(handler.allowed_networks, ["10.0.0.0/8"])
+
+    def test_agent_on_rest_rejects_invalid_allowed_networks(self):
+        # invalid networks are rejected when the decorator is applied
+        for bad_networks in (["not-a-network"], ["10.0.0.5/8"]):
+            with self.subTest(bad_networks=bad_networks):
+                decorator = self.agent.on_rest_get(
+                    "/get-bad-network", Response, allowed_networks=bad_networks
+                )
+                with self.assertRaises(ValueError):
+
+                    @decorator
+                    def _(_ctx: Context):
+                        return {}

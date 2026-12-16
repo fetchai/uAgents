@@ -22,10 +22,11 @@ endpoints were reachable from any client that could connect to the agent's
 server.
 
 This is a **behavioral change** -- the new default is secure-by-default. To
-make an endpoint publicly accessible, pass `public=True`:
+grant access to clients beyond the local machine, pass `allowed_networks`:
 
 ```python
 from uagents import Agent, Context, Model
+from uagents.asgi import ALL_NETWORKS, DOCKER_NETWORKS
 
 agent = Agent(name="alice")
 
@@ -44,27 +45,42 @@ async def get_status(_ctx: Context) -> Response:
     return Response(text="OK")
 
 
-# publicly accessible
-@agent.on_rest_post("/submit-order", Request, Response, public=True)
+# accessible from docker bridge networks (e.g. containerized clients)
+@agent.on_rest_get("/health", Response, allowed_networks=DOCKER_NETWORKS)
+async def get_health(_ctx: Context) -> Response:
+    return Response(text="OK")
+
+
+# accessible from any client
+@agent.on_rest_post(
+    "/submit-order", Request, Response, allowed_networks=ALL_NETWORKS
+)
 async def submit_order(_ctx: Context, req: Request) -> Response:
     return Response(text=f"Received: {req.text}")
 ```
+
+`allowed_networks` takes a list of IP networks in CIDR notation (or single IP
+addresses). Networks must be proper CIDR blocks — values with host bits set
+(for example `10.0.0.5/8`) are rejected with a `ValueError` at registration
+time instead of being silently widened to `10.0.0.0/8`. Requests from loopback
+addresses (`127.0.0.0/8` and `::1`) are always allowed, regardless of the
+setting. A value of `None` (the default) keeps the endpoint local-only.
 
 ### Who Is Affected
 
 If you expose REST endpoints that are consumed by clients on other machines
 (for example, a frontend or webhook service calling your deployed agent), those
 requests will now receive a `403 Forbidden` response unless the endpoint is
-registered with `public=True`.
+registered with `allowed_networks` covering those clients.
 
 Requests from `127.0.0.1` and `::1` are always allowed, regardless of the
-`public` flag.
+`allowed_networks` setting.
 
 ### Related: Configurable Host Binding
 
 The built-in inspector endpoints keep their existing behaviour: `/agent_info`
-remains publicly accessible, while `/messages`, `/connect` and `/disconnect`
-remain local-only.
+remains accessible from any client, while `/messages`, `/connect` and
+`/disconnect` remain local-only.
 
 Additionally, `Agent` and `Bureau` now accept a `host` argument that controls
 the address the server binds to (default `"0.0.0.0"`, i.e. all interfaces).
@@ -81,9 +97,10 @@ The server no longer trusts `X-Forwarded-For` headers from arbitrary peers.
 Previously every client could control the apparent source address via the
 `X-Forwarded-For` header, which allowed bypassing the local-only restriction
 of the inspector endpoints. The server now only accepts forwarded headers
-from loopback proxies (uvicorn's default `forwarded_allow_ips`). If your
-agent runs behind a trusted reverse proxy and relies on forwarded headers,
-pass the proxy addresses explicitly:
+from loopback proxies. The default (`"127.0.0.1,::1"`) is set explicitly by
+uAgents, so it always overrides uvicorn's `FORWARDED_ALLOW_IPS` environment
+variable. If your agent runs behind a trusted reverse proxy and relies on
+forwarded headers, pass the proxy addresses explicitly:
 
 ```python
 agent = Agent(name="alice", forwarded_allow_ips="10.0.0.5,10.0.0.6")

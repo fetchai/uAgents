@@ -39,7 +39,7 @@ from uagents_core.types import (
     AgentType,
 )
 
-from uagents.asgi import HOST, ASGIServer
+from uagents.asgi import ALL_NETWORKS, ASGIServer, FORWARDED_ALLOW_IPS, HOST
 from uagents.communication import Dispenser
 from uagents.config import (
     AVERAGE_BLOCK_INTERVAL,
@@ -329,7 +329,7 @@ class Agent(Sink):
         mark_inactive_on_shutdown: bool = True,
         report_events: bool = True,
         host: str = HOST,
-        forwarded_allow_ips: str | None = None,
+        forwarded_allow_ips: str = FORWARDED_ALLOW_IPS,
     ):
         """
         Initialize an Agent instance.
@@ -372,10 +372,12 @@ class Agent(Sink):
             host (str): The host address the agent's server binds to. Defaults to all
                 interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local loopback
                 connections.
-            forwarded_allow_ips (str | None): Comma-separated list of proxy IP
+            forwarded_allow_ips (str): Comma-separated list of proxy IP
                 addresses whose X-Forwarded-For headers are trusted when deriving
-                the client address. Defaults to the loopback addresses only.
-                Set this only when the agent runs behind a trusted reverse proxy.
+                the client address. Defaults to the loopback addresses only
+                ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+                FORWARDED_ALLOW_IPS environment variable. Set this only when
+                the agent runs behind a trusted reverse proxy.
         """
         self._init_done = False
         self._name = name
@@ -506,7 +508,9 @@ class Agent(Sink):
         # define default rest message handlers if agent inspector is enabled
         if enable_agent_inspector:
 
-            @self.on_rest_get("/agent_info", AgentInfo, public=True)  # type: ignore
+            @self.on_rest_get(
+                "/agent_info", AgentInfo, allowed_networks=ALL_NETWORKS
+            )  # type: ignore
             async def _handle_get_info(_ctx: Context) -> AgentInfo:
                 return AgentInfo(
                     address=self.address,
@@ -1024,7 +1028,7 @@ class Agent(Sink):
         endpoint: str,
         request: type[Model] | None,
         response: type[Model],
-        public: bool = False,
+        allowed_networks: list[str] | None = None,
     ):
         if self._init_done and self._server.has_rest_endpoint(method, endpoint):
             self._logger.warning(
@@ -1040,31 +1044,45 @@ class Agent(Sink):
             self._rest_handlers[(method, endpoint)] = handler
 
             self._server.add_rest_endpoint(
-                self.address, method, endpoint, request, response, public=public
+                self.address,
+                method,
+                endpoint,
+                request,
+                response,
+                allowed_networks=allowed_networks,
             )
 
             return handler
 
         return decorator_on_rest
 
-    def on_rest_get(self, endpoint: str, response: type[Model], public: bool = False):
+    def on_rest_get(
+        self,
+        endpoint: str,
+        response: type[Model],
+        allowed_networks: list[str] | None = None,
+    ):
         """Add a handler for a GET REST endpoint.
 
         Args:
             endpoint (str): The path of the endpoint.
             response (type[Model]): The model defining the response schema.
-            public (bool): Whether the endpoint is accessible to non-loopback
-                clients. Defaults to False, meaning the endpoint can only be
+            allowed_networks (list[str] | None): Additional networks (in CIDR
+                notation or as single IP addresses) whose clients may access
+                the endpoint, on top of loopback clients, which can always
+                access it. Defaults to None, meaning the endpoint can only be
                 reached from the local machine.
         """
-        return self._on_rest("GET", endpoint, None, response, public=public)
+        return self._on_rest(
+            "GET", endpoint, None, response, allowed_networks=allowed_networks
+        )
 
     def on_rest_post(
         self,
         endpoint: str,
         request: type[Model],
         response: type[Model],
-        public: bool = False,
+        allowed_networks: list[str] | None = None,
     ):
         """Add a handler for a POST REST endpoint.
 
@@ -1072,11 +1090,15 @@ class Agent(Sink):
             endpoint (str): The path of the endpoint.
             request (type[Model]): The model defining the request schema.
             response (type[Model]): The model defining the response schema.
-            public (bool): Whether the endpoint is accessible to non-loopback
-                clients. Defaults to False, meaning the endpoint can only be
+            allowed_networks (list[str] | None): Additional networks (in CIDR
+                notation or as single IP addresses) whose clients may access
+                the endpoint, on top of loopback clients, which can always
+                access it. Defaults to None, meaning the endpoint can only be
                 reached from the local machine.
         """
-        return self._on_rest("POST", endpoint, request, response, public=public)
+        return self._on_rest(
+            "POST", endpoint, request, response, allowed_networks=allowed_networks
+        )
 
     def _add_event_handler(
         self,
@@ -1702,7 +1724,7 @@ class Bureau:
         log_level: int | str = logging.INFO,
         shutdown_timeout: int = 60,
         host: str = HOST,
-        forwarded_allow_ips: str | None = None,
+        forwarded_allow_ips: str = FORWARDED_ALLOW_IPS,
     ):
         """
         Initialize a Bureau instance.
@@ -1723,10 +1745,12 @@ class Bureau:
             host (str): The host address the bureau's server binds to. Defaults to
                 all interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
                 loopback connections.
-            forwarded_allow_ips (str | None): Comma-separated list of proxy IP
+            forwarded_allow_ips (str): Comma-separated list of proxy IP
                 addresses whose X-Forwarded-For headers are trusted when deriving
-                the client address. Defaults to the loopback addresses only.
-                Set this only when the agent runs behind a trusted reverse proxy.
+                the client address. Defaults to the loopback addresses only
+                ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+                FORWARDED_ALLOW_IPS environment variable. Set this only when
+                the agent runs behind a trusted reverse proxy.
         """
         self._loop = loop or asyncio.get_event_loop_policy().get_event_loop()
         self._agents: list[Agent] = []
