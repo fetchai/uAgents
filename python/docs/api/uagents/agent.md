@@ -202,7 +202,9 @@ def __init__(name: str | None = None,
              handle_messages_concurrently: bool = False,
              shutdown_timeout: float = 60.0,
              mark_inactive_on_shutdown: bool = True,
-             report_events: bool = True)
+             report_events: bool = True,
+             host: str = HOST,
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize an Agent instance.
@@ -243,6 +245,15 @@ Initialize an Agent instance.
 - `report_events` _bool_ - Whether to report lifecycle, message, and error telemetry
   events to Agentverse. Events are only sent if the agent is also registered on
   Agentverse (resolved at startup). Defaults to True.
+- `host` _str_ - The host address the agent's server binds to. Defaults to all
+  interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local loopback
+  connections.
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
+  addresses whose X-Forwarded-For headers are trusted when deriving
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 
@@ -637,19 +648,45 @@ Decorator to register an event handler for a specific event type.
 
 #### on_rest_get
 ```python
-def on_rest_get(endpoint: str, response: type[Model])
+def on_rest_get(endpoint: str,
+                response: type[Model],
+                allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a GET REST endpoint.
+
+**Arguments**:
+
+- `endpoint` _str_ - The path of the endpoint.
+- `response` _type[Model]_ - The model defining the response schema.
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
+  reached from the local machine.
 
 
 
 #### on_rest_post
 ```python
-def on_rest_post(endpoint: str, request: type[Model], response: type[Model])
+def on_rest_post(endpoint: str,
+                 request: type[Model],
+                 response: type[Model],
+                 allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a POST REST endpoint.
+
+**Arguments**:
+
+- `endpoint` _str_ - The path of the endpoint.
+- `request` _type[Model]_ - The model defining the request schema.
+- `response` _type[Model]_ - The model defining the response schema.
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
+  reached from the local machine.
 
 
 
@@ -860,7 +897,9 @@ def __init__(agents: list[Agent] | None = None,
              network: AgentNetwork = "testnet",
              loop: asyncio.AbstractEventLoop | None = None,
              log_level: int | str = logging.INFO,
-             shutdown_timeout: int = 60)
+             shutdown_timeout: int = 60,
+             host: str = HOST,
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize a Bureau instance.
@@ -879,6 +918,15 @@ Initialize a Bureau instance.
 - `loop` _asyncio.AbstractEventLoop | None_ - The event loop.
 - `log_level` _int | str_ - The logging level for the bureau.
 - `shutdown_timeout` _int_ - The timeout for shutting down the bureau.
+- `host` _str_ - The host address the bureau's server binds to. Defaults to
+  all interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
+  loopback connections.
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
+  addresses whose X-Forwarded-For headers are trusted when deriving
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 

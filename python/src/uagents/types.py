@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -8,6 +9,7 @@ from pydantic import (
     BaseModel,
     Field,
     field_serializer,
+    field_validator,
 )
 from typing_extensions import Self
 from uagents_core.envelope import Envelope
@@ -49,6 +51,20 @@ class RestHandlerDetails(BaseModel):
     endpoint: str
     request_model: type[Model] | None = None
     response_model: type[Model | BaseModel]
+    allowed_networks: list[str] | None = None
+
+    @field_validator("allowed_networks")
+    @classmethod
+    def _validate_allowed_networks(cls, value: list[str] | None) -> list[str] | None:
+        """Ensure each entry is a valid IP network or address."""
+        if value is None:
+            return value
+        for network in value:
+            try:
+                ipaddress.ip_network(network)
+            except ValueError as err:
+                raise ValueError(f"Invalid IP network or address: {network!r}") from err
+        return value
 
 
 class MsgInfo(BaseModel):
