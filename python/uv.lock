@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10, <4.0"
 resolution-markers = [
     "python_full_version >= '3.14' and platform_python_implementation != 'PyPy'",
@@ -2914,7 +2914,7 @@ wheels = [
 
 [[package]]
 name = "uagents"
-version = "0.26.1"
+version = "0.27.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -2955,7 +2955,7 @@ requires-dist = [
     { name = "litellm", marker = "extra == 'llm'", specifier = ">=1.78.6,<2.0" },
     { name = "pydantic", specifier = ">=2.8,<3.0" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
-    { name = "uagents-core", specifier = ">=0.4.12" },
+    { name = "uagents-core", specifier = ">=0.4.13" },
     { name = "uvicorn", specifier = ">=0.30.1,<1.0" },
 ]
 provides-extras = ["all", "wallet", "llm"]
@@ -2974,7 +2974,7 @@ dev = [
 
 [[package]]
 name = "uagents-core"
-version = "0.4.12"
+version = "0.4.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bech32" },
@@ -2983,9 +2983,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b6/d8/8da47337ef2c81a9a7f3d0eb55a4b6029e2d5086deaa1b9eb1507edc4534/uagents_core-0.4.12.tar.gz", hash = "sha256:f2c1495cb93476455a70a4c8117d36c3d84b4c6b439e1e3f60fdc520ac110cf9", size = 120201, upload-time = "2026-10-13T10:34:37.536Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/6a/01f5f4c0636dc34883308e3ed6bb385783d2cd89490eda047ff660259593/uagents_core-0.4.13.tar.gz", hash = "sha256:71b3db696ca4ee450d3a7209d206d70f0dc07097dfe72fe8ce4c34de0ce29f71", size = 126636, upload-time = "2026-12-17T11:43:35.96Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0d/3f/b2a2d130ba0d66cb61b61c1c86512903c913f9bbdb31e45c994f695d8a17/uagents_core-0.4.12-py3-none-any.whl", hash = "sha256:345375122b5ed11cb17b50fd3787e70dc716e6d333b12aaf9563da910bf13a6a", size = 53655, upload-time = "2026-10-13T10:34:36.356Z" },
+    { url = "https://files.pythonhosted.org/packages/55/1e/c3bc2d4d3e1b59fb5225aa58fa97d89923335346cb8cb37a9782878c50b3/uagents_core-0.4.13-py3-none-any.whl", hash = "sha256:6cb0ca014ecedacdb2e092eb69eda472691ee23d91e99695beac23849af1f987", size = 58457, upload-time = "2026-12-17T11:43:34.732Z" },
 ]
 
 [[package]]
