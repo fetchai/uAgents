@@ -10,9 +10,14 @@ carried inside ``ChatMessage`` metadata blocks.
 
 Wire format: ``MetadataContent.metadata`` is ``dict[str, str]``.
 ``verified_actions_data`` is a JSON-stringified :class:`VerifiedActions`.
+
+Version 2 adds optional fields to every tool action: ``session_id``,
+``started_at``, ``ended_at``, ``input_hash`` and ``output_hash``.  All are
+optional so version 1 payloads still validate.
 """
 
 import logging
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -21,7 +26,7 @@ from uagents_core.contrib.protocols.chat import MetadataContent
 
 _logger = logging.getLogger(__name__)
 
-VERIFIED_ACTIONS_VERSION = "1"
+VERIFIED_ACTIONS_VERSION = "2"
 
 META_VERIFIED_ACTIONS_VERSION = "verified_actions_version"
 META_VERIFIED_ACTIONS_DATA = "verified_actions_data"
@@ -38,6 +43,11 @@ class _ToolActionBase(BaseModel):
     reference_id: str = Field(
         description="UUID4 linking this action to its AEVS receipt",
     )
+    session_id: str | None = Field(
+        default=None,
+        description="Conversation session the action belongs to; makes each "
+        "action self-contained when uploaded without its aggregate",
+    )
     status: str = Field(
         description="Outcome of the action: 'success' or 'error'",
     )
@@ -45,8 +55,26 @@ class _ToolActionBase(BaseModel):
         default=None,
         description="Error message when status is 'error'",
     )
+    started_at: datetime | None = Field(
+        default=None,
+        description="Wall-clock start time of the action (UTC)",
+    )
+    ended_at: datetime | None = Field(
+        default=None,
+        description="Wall-clock end time of the action (UTC)",
+    )
     duration_ms: int = Field(
         description="Wall-clock duration of the action in milliseconds",
+    )
+    input_hash: str | None = Field(
+        default=None,
+        description="SHA-256 hex digest of the exact request body bytes, when "
+        "the raw body is available to the capture layer",
+    )
+    output_hash: str | None = Field(
+        default=None,
+        description="SHA-256 hex digest of the exact response body bytes, when "
+        "the raw body is available to the capture layer",
     )
 
 
