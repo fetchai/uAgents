@@ -1,6 +1,7 @@
 """Tests for uagents_core.contrib.protocols.chat.verified_actions."""
 
 import json
+from datetime import datetime, timezone
 
 from uagents_core.contrib.protocols.chat import MetadataContent
 from uagents_core.contrib.protocols.chat.verified_actions import (
@@ -107,6 +108,60 @@ class TestRoundTrip:
 
 
 class TestForwardCompatibility:
+    def test_v2_fields_round_trip(self):
+        """Version 2 fields survive a create/extract cycle."""
+        started = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        ended = datetime(2026, 12, 25, 10, 0, 1, tzinfo=timezone.utc)
+        data = VerifiedActions(
+            session_id="session-1",
+            actions=[
+                WebAction(
+                    reference_id="ref-1",
+                    session_id="session-1",
+                    url="https://api.example.com/data",
+                    method="GET",
+                    status_code=200,
+                    status="success",
+                    started_at=started,
+                    ended_at=ended,
+                    duration_ms=1000,
+                    input_hash="aa" * 32,
+                    output_hash="bb" * 32,
+                ),
+            ],
+        )
+        content = create_verified_actions_content(data)
+        extracted = extract_verified_actions(content)
+
+        assert extracted is not None
+        action = extracted.actions[0]
+        assert isinstance(action, WebAction)
+        assert action.session_id == "session-1"
+        assert action.started_at == started
+        assert action.ended_at == ended
+        assert action.input_hash == "aa" * 32
+        assert action.output_hash == "bb" * 32
+
+    def test_v1_payload_still_validates(self):
+        """Actions recorded before version 2 lack the new fields; they must
+        still parse (new fields default to None)."""
+        data = _sample_data()
+        payload = json.loads(data.model_dump_json())
+        assert VERIFIED_ACTIONS_VERSION == "2"
+
+        content = MetadataContent(
+            metadata={
+                META_VERIFIED_ACTIONS_VERSION: "1",
+                META_VERIFIED_ACTIONS_DATA: json.dumps(payload),
+            }
+        )
+        extracted = extract_verified_actions(content)
+        assert extracted is not None
+        action = extracted.actions[0]
+        assert action.session_id is None
+        assert action.started_at is None
+        assert action.input_hash is None
+
     def test_unknown_fields_ignored(self):
         """Newer version adds fields — old code still parses successfully."""
         data = _sample_data()
@@ -192,6 +247,18 @@ class TestValidateToolAction:
             "method": "GET",
             "status": "success",
             # missing duration_ms
+        }
+        assert validate_tool_action(raw) == UnknownAction()
+
+    def test_invalid_datetime_is_unknown_action(self):
+        raw = {
+            "type": "web",
+            "reference_id": "ref-1",
+            "url": "https://x.com",
+            "method": "GET",
+            "status": "success",
+            "duration_ms": 100,
+            "started_at": "not-a-timestamp",
         }
         assert validate_tool_action(raw) == UnknownAction()
 
