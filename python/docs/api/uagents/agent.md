@@ -125,8 +125,8 @@ ts at which the agent is reachable.
 - `_ledger` - The client for interacting with the blockchain ledger.
 - `_almanac_contract` - The almanac contract for registering agent addresses to endpoints.
 - `_storage` - Key-value store for agent data storage.
-- `_interval_handlers` _list[tuple[IntervalCallback, float]]_ - List of interval
-  handlers and their periods.
+- `_interval_handlers` _list[tuple[IntervalCallback, float | Cron]]_ - List of interval
+  handlers and their periods or cron schedules.
 - `_interval_messages` _set[str]_ - Set of message digests that may be sent by interval tasks.
 - `_signed_message_handlers` _dict[str, MessageCallback]_ - Handlers for signed messages.
 - `_unsigned_message_handlers` _dict[str, MessageCallback]_ - Handlers for
@@ -135,8 +135,8 @@ ts at which the agent is reachable.
 - `_models` _dict[str, type[Model]]_ - Dictionary mapping supported message digests to messages.
 - `_replies` _dict[str, dict[str, type[Model]]]_ - Dictionary of allowed replies for each type
   of incoming message.
-- `_queries` _dict[str, asyncio.Future]_ - Dictionary mapping query senders to their response
-  Futures.
+- `_queries` _dict[tuple[str, uuid.UUID], asyncio.Future]_ - Dictionary mapping query
+  (sender, session) pairs to their response Futures.
 - `_dispatcher` - The dispatcher for internal handling/sorting of messages.
 - `_dispenser` - The dispatcher for external message handling.
 - `_message_queue` - Asynchronous queue for incoming messages.
@@ -157,6 +157,7 @@ ts at which the agent is reachable.
 - `_metadata` _dict[str, Any]_ - Metadata associated with the agent.
 - `_readme` _str | None_ - The agent's README file.
 - `_avatar_url` _str | None_ - The URL for the agent's avatar image on Agentverse.
+- `_banner_url` _str | None_ - The URL for the agent's profile banner image on Agentverse.
   
   Properties:
 - `name` _str_ - The name of the agent.
@@ -173,7 +174,7 @@ ts at which the agent is reachable.
 
 
 #### __init__
-```python[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/agent.py#L204)
+```python[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/agent.py#L240)
 def __init__(name: str | None = None,
              port: int | None = None,
              seed: str | None = None,
@@ -183,7 +184,6 @@ def __init__(name: str | None = None,
              proxy: bool = False,
              resolve: Resolver | None = None,
              registration_policy: AgentRegistrationPolicy | None = None,
-             enable_wallet_messaging: bool | dict[str, str] = False,
              wallet_key_derivation_index: int = 0,
              max_resolver_endpoints: int | None = None,
              version: str | None = None,
@@ -196,9 +196,15 @@ def __init__(name: str | None = None,
              description: str | None = None,
              handle: str | None = None,
              avatar_url: str | None = None,
+             banner_url: str | None = None,
              publish_agent_details: bool = True,
              store_message_history: bool = False,
-             handle_messages_concurrently: bool = False)
+             handle_messages_concurrently: bool = False,
+             shutdown_timeout: float = 60.0,
+             mark_inactive_on_shutdown: bool = True,
+             report_events: bool = True,
+             host: str = HOST,
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize an Agent instance.
@@ -214,9 +220,6 @@ Initialize an Agent instance.
 - `proxy` _bool_ - True if the agent will receive messages via an Agentverse proxy endpoint.
 - `resolve` _Resolver | None_ - The resolver to use for agent communication.
 - `registration_policy` _AgentRegistrationPolicy | None_ - The agent registration policy.
-- `enable_wallet_messaging` _bool | dict[str, str]_ - Whether to enable
-  wallet messaging. If '{"chain_id": CHAIN_ID}' is provided, this sets the chain ID for
-  the messaging server.
 - `wallet_key_derivation_index` _int_ - The index used for deriving the wallet key.
 - `max_resolver_endpoints` _int | None_ - The maximum number of endpoints to resolve.
 - `version` _str | None_ - The version of the agent.
@@ -229,24 +232,28 @@ Initialize an Agent instance.
 - `description` _str | None_ - A short description of the agent.
 - `handle` _str | None_ - A unique handle for the agent on Agentverse.
 - `avatar_url` _str | None_ - The URL for the agent's avatar image on Agentverse.
+- `banner_url` _str | None_ - The URL for the agent's profile banner image on Agentverse.
 - `publish_agent_details` _bool_ - Publish agent details to Agentverse on connection via
   local agent inspector.
 - `store_message_history` _bool_ - Store the message history for the agent.
 - `handle_messages_concurrently` _bool_ - Whether to handle incoming messages concurrently.
-
-
-
-#### initialize_wallet_messaging
-```python
-def initialize_wallet_messaging(enable_wallet_messaging: bool
-                                | dict[str, str])
-```
-
-Initialize wallet messaging for the agent.
-
-**Arguments**:
-
-- `enable_wallet_messaging` _bool | dict[str, str]_ - Wallet messaging configuration.
+- `shutdown_timeout` _float_ - Maximum time in seconds to wait for tasks to complete during
+  graceful shutdown. Defaults to 60.0 seconds.
+- `mark_inactive_on_shutdown` _bool_ - Whether to mark the agent as inactive in Almanac
+  during shutdown. Set to False for deployments where a new instance replaces this one
+  (e.g., Kubernetes rolling updates). Defaults to True.
+- `report_events` _bool_ - Whether to report lifecycle, message, and error telemetry
+  events to Agentverse. Events are only sent if the agent is also registered on
+  Agentverse (resolved at startup). Defaults to True.
+- `host` _str_ - The host address the agent's server binds to. Defaults to all
+  interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local loopback
+  connections.
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
+  addresses whose X-Forwarded-For headers are trusted when deriving
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 
@@ -553,6 +560,29 @@ Decorator to register an interval handler for the provided period.
 
 
 
+#### on_schedule
+```python
+def on_schedule(cron: str,
+                tz: str | tzinfo | None = None,
+                messages: type[Model] | set[type[Model]] | None = None)
+```
+
+Decorator to register a handler that runs on a cron schedule.
+
+**Arguments**:
+
+- `cron` _str_ - The cron expression, e.g. "*/5 * * * *" for every 5 minutes.
+- `tz` _str | tzinfo | None_ - The timezone to evaluate the schedule in, e.g.
+  "Europe/London". Defaults to UTC.
+- `messages` _type[Model] | set[type[Model]] | None_ - Optional message types.
+  
+
+**Returns**:
+
+- `Callable` - The decorator function for registering scheduled handlers.
+
+
+
 #### on_query
 ```python
 @deprecated(
@@ -618,28 +648,45 @@ Decorator to register an event handler for a specific event type.
 
 #### on_rest_get
 ```python
-def on_rest_get(endpoint: str, response: type[Model])
+def on_rest_get(endpoint: str,
+                response: type[Model],
+                allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a GET REST endpoint.
+
+**Arguments**:
+
+- `endpoint` _str_ - The path of the endpoint.
+- `response` _type[Model]_ - The model defining the response schema.
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
+  reached from the local machine.
 
 
 
 #### on_rest_post
 ```python
-def on_rest_post(endpoint: str, request: type[Model], response: type[Model])
+def on_rest_post(endpoint: str,
+                 request: type[Model],
+                 response: type[Model],
+                 allowed_networks: list[str] | None = None)
 ```
 
 Add a handler for a POST REST endpoint.
 
+**Arguments**:
 
-
-#### on_wallet_message
-```python
-def on_wallet_message()
-```
-
-Add a handler for wallet messages.
+- `endpoint` _str_ - The path of the endpoint.
+- `request` _type[Model]_ - The model defining the request schema.
+- `response` _type[Model]_ - The model defining the response schema.
+- `allowed_networks` _list[str] | None_ - Additional networks (in CIDR
+  notation or as single IP addresses) whose clients may access
+  the endpoint, on top of loopback clients, which can always
+  access it. Defaults to None, meaning the endpoint can only be
+  reached from the local machine.
 
 
 
@@ -706,6 +753,15 @@ Handle a REST request.
 - `method` _RestMethod_ - The REST method.
 - `endpoint` _str_ - The REST endpoint.
 - `message` _Model_ - The message content.
+
+
+
+#### run_shutdown_tasks
+```python
+async def run_shutdown_tasks()
+```
+
+Perform shutdown actions.
 
 
 
@@ -817,8 +873,8 @@ This class manages a collection of agents and orchestrates their execution.
 - `_agents` _list[Agent]_ - The list of agents to be managed by the bureau.
 - `_endpoints` _list[dict[str, Any]]_ - The endpoint configuration for the bureau.
 - `_port` _int_ - The port on which the bureau's server runs.
-- `_queries` _dict[str, asyncio.Future]_ - dictionary mapping query senders to their
-  response Futures.
+- `_queries` _dict[tuple[str, uuid.UUID], asyncio.Future]_ - dictionary mapping query
+  (sender, session) pairs to their response Futures.
 - `_logger` _Logger_ - The logger instance.
 - `_server` _ASGIServer_ - The ASGI server instance for handling requests.
 - `_agentverse` _AgentverseConfig_ - The agentverse configuration for the bureau.
@@ -840,7 +896,10 @@ def __init__(agents: list[Agent] | None = None,
              seed: str | None = None,
              network: AgentNetwork = "testnet",
              loop: asyncio.AbstractEventLoop | None = None,
-             log_level: int | str = logging.INFO)
+             log_level: int | str = logging.INFO,
+             shutdown_timeout: int = 60,
+             host: str = HOST,
+             forwarded_allow_ips: str = FORWARDED_ALLOW_IPS)
 ```
 
 Initialize a Bureau instance.
@@ -858,6 +917,16 @@ Initialize a Bureau instance.
 - `network` _Literal["mainnet", "testnet"]_ - The network to use for the agent.
 - `loop` _asyncio.AbstractEventLoop | None_ - The event loop.
 - `log_level` _int | str_ - The logging level for the bureau.
+- `shutdown_timeout` _int_ - The timeout for shutting down the bureau.
+- `host` _str_ - The host address the bureau's server binds to. Defaults to
+  all interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
+  loopback connections.
+- `forwarded_allow_ips` _str_ - Comma-separated list of proxy IP
+  addresses whose X-Forwarded-For headers are trusted when deriving
+  the client address. Defaults to the loopback addresses only
+  ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+  FORWARDED_ALLOW_IPS environment variable. Set this only when
+  the agent runs behind a trusted reverse proxy.
 
 
 

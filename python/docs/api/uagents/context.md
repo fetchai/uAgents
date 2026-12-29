@@ -266,28 +266,7 @@ Send a message to the specified destination and receive a response.
 
 
 
-#### send_wallet_message[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L246)
-```python
-@abstractmethod
-async def send_wallet_message(destination: str, text: str, msg_type: int = 1)
-```
-
-Send a message to the wallet of the specified destination.
-
-**Arguments**:
-
-- `destination` _str_ - The destination address to send the message to.
-- `text` _str_ - The text of the message to be sent.
-- `msg_type` _int_ - The type of the message to be sent.
-  
-
-**Returns**:
-
-  None
-
-
-
-## InternalContext Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L267)
+## InternalContext Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L247)
 
 ```python
 class InternalContext(Context)
@@ -297,7 +276,7 @@ Represents the agent internal context for proactive behaviour.
 
 
 
-#### session[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L311)
+#### session[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L293)
 ```python
 @property
 def session() -> uuid.UUID
@@ -311,7 +290,7 @@ Get the session UUID associated with the context.
 
 
 
-#### outbound_messages[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L321)
+#### outbound_messages[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L303)
 ```python
 @property
 def outbound_messages() -> dict[str, list[tuple[JsonStr, str]]]
@@ -325,7 +304,7 @@ Get the dictionary of outbound messages associated with the context.
 
 
 
-#### session_history[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L331)
+#### session_history[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L313)
 ```python
 def session_history() -> list[EnvelopeHistoryEntry] | None
 ```
@@ -338,7 +317,7 @@ Get the message history associated with the context session.
 
 
 
-#### send[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L417)
+#### send[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L399)
 ```python
 async def send(destination: str,
                message: Model,
@@ -352,7 +331,7 @@ contexts, like 'replies', 'message_received', or 'protocol'.
 
 
 
-#### send_and_receive[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L593)
+#### send_and_receive[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L596)
 ```python
 async def send_and_receive(
     destination: str,
@@ -380,7 +359,7 @@ Send a message to the specified destination and receive a response.
 
 
 
-## ExternalContext Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L692)
+## ExternalContext Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L662)
 
 ```python
 class ExternalContext(InternalContext)
@@ -391,8 +370,8 @@ Represents the reactive context in which messages are handled and processed.
 **Attributes**:
 
 - `_message_received` _MsgInfo_ - The received message.
-- `_queries` _dict[str, asyncio.Future] | None_ - dictionary mapping query senders to their
-  response Futures.
+- `_queries` _dict[tuple[str, uuid.UUID], asyncio.Future] | None_ - dictionary mapping query
+  (sender, session) pairs to their response Futures.
 - `_replies` _dict[str, dict[str, type[Model]]] | None_ - Dictionary of allowed reply digests
   for each type of incoming message.
 - `_protocol` _tuple[str, Protocol] | None_ - The supported protocol digest
@@ -400,10 +379,11 @@ Represents the reactive context in which messages are handled and processed.
 
 
 
-#### __init__[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L706)
+#### __init__[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L676)
 ```python
 def __init__(message_received: MsgInfo,
-             queries: dict[str, asyncio.Future] | None = None,
+             queries: dict[tuple[str, uuid.UUID], asyncio.Future]
+             | None = None,
              replies: dict[str, dict[str, type[Model]]] | None = None,
              protocol: tuple[str, "Protocol"] | None = None,
              **kwargs)
@@ -414,15 +394,15 @@ Initialize the ExternalContext instance and attributes needed from the InternalC
 **Arguments**:
 
 - `message_received` _MsgInfo_ - Information about the received message.
-- `queries` _dict[str, asyncio.Future]_ - Dictionary mapping query senders to their
-  response Futures.
+- `queries` _dict[tuple[str, uuid.UUID], asyncio.Future]_ - Dictionary mapping query
+  (sender, session) pairs to their response Futures.
 - `replies` _dict[str, dict[str, type[Model]]] | None_ - Dictionary of allowed replies
   for each type of incoming message.
 - `protocol` _tuple[str, Protocol] | None_ - The optional tuple of protocols.
 
 
 
-#### validate_replies[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L731)
+#### validate_replies[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L701)
 ```python
 def validate_replies(message_type: type[Model]) -> None
 ```
@@ -435,7 +415,7 @@ If the context specifies replies, ensure that a valid reply was sent.
 
 
 
-#### send[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L772)
+#### send[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/context.py#L742)
 ```python
 async def send(destination: str,
                message: Model,

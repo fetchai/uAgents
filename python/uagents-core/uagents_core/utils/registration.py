@@ -52,7 +52,6 @@ import requests
 from pydantic import BaseModel, Field, model_validator
 
 from uagents_core.config import (
-    DEFAULT_ALMANAC_API_PATH,
     DEFAULT_REQUEST_TIMEOUT,
     AgentverseConfig,
 )
@@ -93,9 +92,11 @@ class AgentverseRegistrationRequest(BaseModel):
     protocols: list[str] = Field(
         description="List of protocols supported by the agent."
     )
-    metadata: dict[str, str | list[str] | dict[str, str]] | None = Field(
-        default=None,
-        description="Additional metadata about the agent (e.g. geolocation).",
+    metadata: AgentMetadata | dict[str, str | list[str] | dict[str, str]] | None = (
+        Field(
+            default=None,
+            description="Additional metadata about the agent (e.g. geolocation).",
+        )
     )
     type: AgentType = Field(
         default="uagent", description="Agentverse registration type."
@@ -109,6 +110,16 @@ class AgentverseRegistrationRequest(BaseModel):
         default=None,
         description="Agent avatar URL to be shown on its Agentverse profile.",
     )
+    banner_url: str | None = Field(
+        default=None,
+        description="Agent profile banner URL to be shown on its Agentverse profile.",
+    )
+    starter_prompts: list[str] | None = Field(
+        default=None,
+        description=(
+            "Example prompts suggesting how users can interact with this agent."
+        ),
+    )
     handle: str | None = Field(
         default=None,
         max_length=40,
@@ -117,6 +128,10 @@ class AgentverseRegistrationRequest(BaseModel):
     active: bool = Field(
         default=True,
         description="Set agent as active immediately after registration.",
+    )
+    track_interactions: bool | None = Field(
+        default=True,
+        description="Whether to track interactions of this agent in Agentverse.",
     )
 
     @model_validator(mode="after")
@@ -368,18 +383,25 @@ def _register_in_agentverse(
         extra=registration_metadata,
     )
 
+    if agent_details.track_interactions:
+        endpoints = [AgentEndpoint(url=agentverse_config.proxy_endpoint, weight=1)]
+    else:
+        endpoints = [AgentEndpoint(url=agent_details.endpoint, weight=1)]
+
     reg_request = RegistrationRequest(
         address=agent_address,
         name=agent_details.name,
         handle=agent_details.handle,
-        url=agent_details.avatar_url,
+        url=agent_details.endpoint,
         agent_type=agent_details.type,
         profile=AgentProfile(
             description=agent_details.description or "",
             readme=agent_details.readme or "",
             avatar_url=agent_details.avatar_url or "",
+            banner_url=agent_details.banner_url or "",
+            starter_prompts=agent_details.starter_prompts or [],
         ),
-        endpoints=[AgentEndpoint(url=agent_details.endpoint, weight=1)],
+        endpoints=endpoints,
         protocols=agent_details.protocols,
         metadata=agent_details.metadata,
     )
@@ -438,7 +460,12 @@ def register_in_agentverse(
     return False
 
 
-def _update_agent_status(active: bool, identity: Identity):
+def _update_agent_status(
+    active: bool,
+    identity: Identity,
+    *,
+    agentverse_config: AgentverseConfig | None = None,
+):
     """Update the agent's active/inactive status in the Almanac API.
 
     Active agents are kept synchronized by Agentverse and remain
@@ -448,7 +475,7 @@ def _update_agent_status(active: bool, identity: Identity):
     Raises:
         AgentverseRequestError: If the status update API call fails.
     """
-    almanac_api = AgentverseConfig().url + DEFAULT_ALMANAC_API_PATH
+    almanac_api = (agentverse_config or AgentverseConfig()).almanac_api
 
     status_update = AgentStatusUpdate(
         agent_identifier=identity.address, is_active=active
@@ -466,7 +493,12 @@ def _update_agent_status(active: bool, identity: Identity):
     )
 
 
-def update_agent_status(active: bool, identity: Identity) -> bool:
+def update_agent_status(
+    active: bool,
+    identity: Identity,
+    *,
+    agentverse_config: AgentverseConfig | None = None,
+) -> bool:
     """Update the agent's active/inactive status (error-safe wrapper).
 
     This is a convenience wrapper that catches :class:`AgentverseRequestError`
@@ -476,13 +508,15 @@ def update_agent_status(active: bool, identity: Identity) -> bool:
         active: ``True`` to mark the agent as active (discoverable),
             ``False`` to mark it as inactive.
         identity: The cryptographic identity of the agent.
+        agentverse_config: Custom API configuration. Defaults to the
+            standard Agentverse production endpoint.
 
     Returns:
         ``True`` if the status update succeeded, ``False`` otherwise.
         On failure, the error is logged but not raised.
     """
     try:
-        _update_agent_status(active, identity)
+        _update_agent_status(active, identity, agentverse_config=agentverse_config)
         return True
     except AgentverseRequestError as e:
         logger.error(msg=str(e), exc_info=e.from_exc)
@@ -544,7 +578,7 @@ def register_agent(
 
     if agent_registration.active:
         logger.info("setting agent as active...")
-        _update_agent_status(True, identity)
+        _update_agent_status(True, identity, agentverse_config=agentverse_config)
         logger.info("successfully set agent to active.")
 
     return True
@@ -555,9 +589,12 @@ def register_chat_agent(
     endpoint: str,
     active: bool,
     credentials: RegistrationRequestCredentials,
+    track_interactions: bool = True,
     description: str | None = None,
     readme: str | None = None,
     avatar_url: str | None = None,
+    banner_url: str | None = None,
+    starter_prompts: list[str] | None = None,
     metadata: AgentMetadata | dict[str, str | list[str] | dict[str, str]] | None = None,
     agentverse_config: AgentverseConfig | None = None,
 ) -> bool:
@@ -572,7 +609,8 @@ def register_chat_agent(
     1. **Identity verification** -- If this is a new agent, proves ownership
        via a cryptographic challenge signed with the agent's seed phrase.
     2. **Agent details registration** -- Creates or updates the agent's name,
-       endpoint, readme, avatar, and metadata on Agentverse.
+       endpoint, readme, avatar, banner, starter prompts, and metadata on
+       Agentverse.
     3. **Status activation** -- If ``active=True``, marks the agent as active
        in the Almanac so it remains discoverable.
 
@@ -591,6 +629,9 @@ def register_chat_agent(
         readme: Longer markdown description of the agent's capabilities.
             This is displayed on the agent's detail page in Agentverse.
         avatar_url: URL to the agent's avatar image.
+        banner_url: URL to the agent's profile banner image.
+        starter_prompts: Optional list of example prompts shown on the agent's
+            Agentverse profile.
         metadata: Additional metadata such as categories, tags, geolocation,
             contact details, and visibility (``is_public``). Can be a dict
             or an :class:`AgentMetadata` instance.
@@ -638,11 +679,6 @@ def register_chat_agent(
     chat_protocol = [
         ProtocolSpecification.compute_digest(chat_protocol_spec.manifest())
     ]
-    raw_metadata = (
-        metadata.model_dump(exclude_unset=True)
-        if isinstance(metadata, AgentMetadata)
-        else metadata
-    )
     request = AgentverseRegistrationRequest(
         name=name,
         endpoint=endpoint,
@@ -651,7 +687,10 @@ def register_chat_agent(
         description=description,
         readme=readme,
         avatar_url=avatar_url,
-        metadata=raw_metadata,
+        banner_url=banner_url,
+        starter_prompts=starter_prompts,
+        metadata=metadata,
+        track_interactions=track_interactions,
     )
     config = agentverse_config or AgentverseConfig()
 

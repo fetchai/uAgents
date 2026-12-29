@@ -1,9 +1,11 @@
 # pylint: disable=protected-access
 import asyncio
 import unittest
+import uuid
 
 from aioresponses import aioresponses
 from uagents_core.envelope import Envelope
+from uagents_core.identity import generate_user_address
 
 from uagents import Agent, Protocol
 from uagents.agent import AgentRepresentation
@@ -81,8 +83,9 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
         async def _(ctx, sender, msg):
             pass
 
-        @proto1.on_message(model=Message, replies=Incoming)
+        @proto1.on_message(model=Message, replies={Incoming, Response})
         async def _(ctx, sender, msg):
+            await ctx.send(sender, Response(text="response"))
             await asyncio.sleep(1.1)
             await ctx.send(sender, incoming)
 
@@ -99,7 +102,8 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
         schema_digest: str,
         sender: str,
         replies: dict[str, dict[str, type[Model]]] | None = None,
-        queries: dict[str, asyncio.Future] | None = None,
+        queries: dict[tuple[str, uuid.UUID], asyncio.Future] | None = None,
+        session: uuid.UUID | None = None,
     ):
         return ExternalContext(
             agent=AgentRepresentation(
@@ -112,10 +116,9 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
             ledger=self.alice._ledger,
             resolver=self.alice._resolver,
             dispenser=self.alice._dispenser,
-            wallet_messaging_client=self.alice._wallet_messaging_client,
             logger=self.alice._logger,
             queries=queries,
-            session=None,
+            session=session,
             replies=replies,
             message_received=MsgInfo(
                 message=message, sender=sender, schema_digest=schema_digest
@@ -271,6 +274,44 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
             session=context.session,
         )
 
+        self.assertEqual(result, exp_msg_status)
+
+    async def test_send_raw_resolves_sync_query_for_matching_session(self):
+        """A sync reply must resolve only the pending query with a matching session."""
+        sender = generate_user_address()
+        session_a = uuid.uuid4()
+        session_b = uuid.uuid4()
+        future_a: asyncio.Future = asyncio.get_running_loop().create_future()
+        future_b: asyncio.Future = asyncio.get_running_loop().create_future()
+        queries = {
+            (sender, session_a): future_a,
+            (sender, session_b): future_b,
+        }
+
+        # the handler's context belongs to dialogue a: replying to the sender
+        # must resolve a's pending query and leave b's untouched
+        context = self.get_external_context(
+            incoming,
+            incoming_digest,
+            sender=sender,
+            queries=queries,
+            session=session_a,
+        )
+        result = await context.send(sender, msg)
+
+        self.assertTrue(future_a.done())
+        self.assertEqual(future_a.result(), (msg.model_dump_json(), msg_digest))
+        self.assertFalse(future_b.done())
+        self.assertNotIn((sender, session_a), queries)
+        self.assertIn((sender, session_b), queries)
+
+        exp_msg_status = MsgStatus(
+            status=DeliveryStatus.DELIVERED,
+            detail="Sync message resolved",
+            destination=sender,
+            endpoint="",
+            session=session_a,
+        )
         self.assertEqual(result, exp_msg_status)
 
     @aioresponses()
@@ -481,14 +522,15 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(dispatcher.pending_responses), 0)
 
     async def test_send_and_receive_async_success(self):
+        # Bob's handler sends a Response on the same session before the
+        # awaited Incoming arrives. The Response is routed to the regular handler
+        # while the Incoming is routed to the response future.
         context = self.alice._build_context()
 
-        # Perform the actual operation
         response, status = await context.send_and_receive(
             self.bob.address, msg, response_type=Incoming, timeout=5
         )
 
-        # Define the expected message status
         exp_msg_status = MsgStatus(
             status=DeliveryStatus.DELIVERED,
             detail="Message dispatched locally",
@@ -497,7 +539,6 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
             session=context.session,
         )
 
-        # Assertions
         self.assertEqual(status, exp_msg_status)
         self.assertEqual(response, incoming)
         self.assertEqual(len(dispatcher.pending_responses), 0)
@@ -529,21 +570,19 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
         class WrongMessage(Model):
             wrong: str
 
-        # Perform the actual operation
         response, status = await context.send_and_receive(
-            self.bob.address, msg, response_type=WrongMessage, timeout=5
+            self.bob.address, msg, response_type=WrongMessage, timeout=2
         )
 
-        # Define the expected message status
         exp_msg_status = MsgStatus(
             status=DeliveryStatus.FAILED,
-            detail="Received unexpected response type",
+            detail="Timeout waiting for response",
             destination=self.bob.address,
             endpoint="",
             session=context.session,
         )
 
-        # Assertions
+        self.assertIsNone(response)
         self.assertEqual(status, exp_msg_status)
         self.assertEqual(len(dispatcher.pending_responses), 0)
 
@@ -581,21 +620,19 @@ class TestContextSendMethods(unittest.IsolatedAsyncioTestCase):
         class WrongAgain(Model):
             wrong: str
 
-        # Perform the actual operation
         response, status = await context.send_and_receive(
-            self.bob.address, msg, response_type={WrongMessage, WrongAgain}, timeout=5
+            self.bob.address, msg, response_type={WrongMessage, WrongAgain}, timeout=2
         )
 
-        # Define the expected message status
         exp_msg_status = MsgStatus(
             status=DeliveryStatus.FAILED,
-            detail="Received unexpected response type",
+            detail="Timeout waiting for response",
             destination=self.bob.address,
             endpoint="",
             session=context.session,
         )
 
-        # Assertions
+        self.assertIsNone(response)
         self.assertEqual(status, exp_msg_status)
         self.assertEqual(len(dispatcher.pending_responses), 0)
 
@@ -699,32 +736,40 @@ class TestMessageHistory(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages), 0)
 
     async def test_messages_deleted_after_retention_period(self):
+        async def wait_for_count(get_count, expected, timeout=2.0):
+            deadline = asyncio.get_running_loop().time() + timeout
+            while get_count() != expected:
+                if asyncio.get_running_loop().time() > deadline:
+                    break
+                await asyncio.sleep(0.01)
+            return get_count()
+
         ctx = self.alice._build_context()
         await ctx.send(self.bob_retention_period.address, msg)
-        await asyncio.sleep(0.1)
 
         message_history = self.bob_retention_period._message_history
         assert message_history is not None
-        msgs = message_history.get_cached_messages().envelopes
-        self.assertEqual(len(msgs), 2)
 
-        stored_msgs = message_history.get_session_messages(ctx.session)
-        self.assertEqual(len(stored_msgs), 2)
+        def cached_count():
+            return len(message_history.get_cached_messages().envelopes)
 
-        await asyncio.sleep(1)
+        def stored_count():
+            return len(message_history.get_session_messages(ctx.session))
+
+        self.assertEqual(await wait_for_count(cached_count, 2), 2)
+        self.assertEqual(stored_count(), 2)
+
+        # timestamps have 1s resolution, so wait > 2s to guarantee expiry
+        await asyncio.sleep(2.1)
         await ctx.send(self.bob_retention_period.address, msg)
-        await asyncio.sleep(0.1)
-
-        msgs = message_history.get_cached_messages().envelopes
-
-        # The first 2 messages should be deleted from cache, leaving only the second 2
-        self.assertEqual(len(msgs), 2)
 
         # All messages should still be in storage since session is still active
-        stored_msgs = message_history.get_session_messages(ctx.session)
-        self.assertEqual(len(stored_msgs), 4)
+        self.assertEqual(await wait_for_count(stored_count, 4), 4)
 
-        await asyncio.sleep(1)
+        # The first 2 messages should be deleted from cache, leaving only the second 2
+        self.assertEqual(cached_count(), 2)
+
+        await asyncio.sleep(2.1)
         message_history.apply_retention_policy()
         stored_msgs = message_history.get_session_messages(ctx.session)
 

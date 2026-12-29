@@ -3,10 +3,14 @@
 import asyncio
 import contextlib
 import functools
+import itertools
 import logging
 import os
+import traceback
 import uuid
-from typing import Any, NoReturn
+from collections.abc import Iterator
+from datetime import tzinfo
+from typing import Any
 
 import aiohttp
 import requests
@@ -16,12 +20,26 @@ from cosmpy.crypto.address import Address
 from pydantic import ValidationError
 from typing_extensions import deprecated
 from uagents_core.config import AgentverseConfig
+from uagents_core.events import (
+    AgentBatchEvents,
+    AgentEventsHandle,
+    EventsDispatcher,
+    SharedEventsDispatcher,
+    dispatch_events,
+    is_registered_on_agentverse,
+)
 from uagents_core.identity import Identity, derive_key_from_seed, is_user_address
 from uagents_core.models import ErrorMessage, Model
 from uagents_core.registration import AgentProfile, RegistrationRequest
-from uagents_core.types import AddressPrefix, AgentEndpoint, AgentInfo, AgentType
+from uagents_core.types import (
+    AddressPrefix,
+    AgentEndpoint,
+    AgentInfo,
+    AgentMetadata,
+    AgentType,
+)
 
-from uagents.asgi import ASGIServer
+from uagents.asgi import ALL_NETWORKS, ASGIServer, FORWARDED_ALLOW_IPS, HOST
 from uagents.communication import Dispenser
 from uagents.config import (
     AVERAGE_BLOCK_INTERVAL,
@@ -54,6 +72,7 @@ from uagents.network import (
     InsufficientFundsError,
     get_almanac_contract,
     get_ledger,
+    is_ledger_rpc_unavailable,
 )
 from uagents.protocol import Protocol
 from uagents.registration import (
@@ -67,9 +86,9 @@ from uagents.registration import (
     update_agent_status,
 )
 from uagents.resolver import GlobalResolver, Resolver
+from uagents.schedule import Cron
 from uagents.storage import KeyValueStore, get_or_create_private_keys
 from uagents.types import (
-    AgentMetadata,
     AgentNetwork,
     EnvelopeHistory,
     EnvelopeHistoryEntry,
@@ -92,29 +111,34 @@ async def _run_interval(
     func: IntervalCallback,
     logger: logging.Logger,
     context_factory: ContextFactory,
-    period: float,
-) -> NoReturn:
+    delays: Iterator[float],
+) -> None:
     """
-    Run the provided interval callback function at a specified period.
+    Run the provided interval callback function after each of the given delays.
 
     Args:
         func (IntervalCallback): The interval callback function to run.
         logger (logging.Logger): The logger instance for logging interval handler activities.
         context_factory (ContextFactory): The factory function for creating the context.
-        period (float): The time period at which to run the callback function.
+        delays (Iterator[float]): The time in seconds to wait before each run.
     """
-    while True:
+    for delay in delays:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+
         try:
             ctx = context_factory()
-            await func(ctx)
+            await asyncio.shield(func(ctx))
+        except asyncio.CancelledError:
+            return
         except OSError as ex:
             logger.exception(f"OS Error in interval handler: {ex}")
         except RuntimeError as ex:
             logger.exception(f"Runtime Error in interval handler: {ex}")
         except Exception as ex:
             logger.exception(f"Exception in interval handler: {ex}")
-
-        await asyncio.sleep(period)
 
 
 async def _send_error_message(ctx: Context, destination: str, msg: ErrorMessage):
@@ -227,8 +251,8 @@ class Agent(Sink):
         _ledger: The client for interacting with the blockchain ledger.
         _almanac_contract: The almanac contract for registering agent addresses to endpoints.
         _storage: Key-value store for agent data storage.
-        _interval_handlers (list[tuple[IntervalCallback, float]]): List of interval
-        handlers and their periods.
+        _interval_handlers (list[tuple[IntervalCallback, float | Cron]]): List of interval
+        handlers and their periods or cron schedules.
         _interval_messages (set[str]): Set of message digests that may be sent by interval tasks.
         _signed_message_handlers (dict[str, MessageCallback]): Handlers for signed messages.
         _unsigned_message_handlers (dict[str, MessageCallback]): Handlers for
@@ -237,8 +261,8 @@ class Agent(Sink):
         _models (dict[str, type[Model]]): Dictionary mapping supported message digests to messages.
         _replies (dict[str, dict[str, type[Model]]]): Dictionary of allowed replies for each type
         of incoming message.
-        _queries (dict[str, asyncio.Future]): Dictionary mapping query senders to their response
-        Futures.
+        _queries (dict[tuple[str, uuid.UUID], asyncio.Future]): Dictionary mapping query
+        (sender, session) pairs to their response Futures.
         _dispatcher: The dispatcher for internal handling/sorting of messages.
         _dispenser: The dispatcher for external message handling.
         _message_queue: Asynchronous queue for incoming messages.
@@ -259,6 +283,7 @@ class Agent(Sink):
         _metadata (dict[str, Any]): Metadata associated with the agent.
         _readme (str | None): The agent's README file.
         _avatar_url (str | None): The URL for the agent's avatar image on Agentverse.
+        _banner_url (str | None): The URL for the agent's profile banner image on Agentverse.
 
     Properties:
         name (str): The name of the agent.
@@ -284,7 +309,6 @@ class Agent(Sink):
         proxy: bool = False,
         resolve: Resolver | None = None,
         registration_policy: AgentRegistrationPolicy | None = None,
-        enable_wallet_messaging: bool | dict[str, str] = False,
         wallet_key_derivation_index: int = 0,
         max_resolver_endpoints: int | None = None,
         version: str | None = None,
@@ -297,9 +321,15 @@ class Agent(Sink):
         description: str | None = None,
         handle: str | None = None,
         avatar_url: str | None = None,
+        banner_url: str | None = None,
         publish_agent_details: bool = True,
         store_message_history: bool = False,
         handle_messages_concurrently: bool = False,
+        shutdown_timeout: float = 60.0,
+        mark_inactive_on_shutdown: bool = True,
+        report_events: bool = True,
+        host: str = HOST,
+        forwarded_allow_ips: str = FORWARDED_ALLOW_IPS,
     ):
         """
         Initialize an Agent instance.
@@ -314,9 +344,6 @@ class Agent(Sink):
             proxy (bool): True if the agent will receive messages via an Agentverse proxy endpoint.
             resolve (Resolver | None): The resolver to use for agent communication.
             registration_policy (AgentRegistrationPolicy | None): The agent registration policy.
-            enable_wallet_messaging (bool | dict[str, str]): Whether to enable
-            wallet messaging. If '{"chain_id": CHAIN_ID}' is provided, this sets the chain ID for
-            the messaging server.
             wallet_key_derivation_index (int): The index used for deriving the wallet key.
             max_resolver_endpoints (int | None): The maximum number of endpoints to resolve.
             version (str | None): The version of the agent.
@@ -329,14 +356,34 @@ class Agent(Sink):
             description (str | None): A short description of the agent.
             handle (str | None): A unique handle for the agent on Agentverse.
             avatar_url (str | None): The URL for the agent's avatar image on Agentverse.
+            banner_url (str | None): The URL for the agent's profile banner image on Agentverse.
             publish_agent_details (bool): Publish agent details to Agentverse on connection via
             local agent inspector.
             store_message_history (bool): Store the message history for the agent.
             handle_messages_concurrently (bool): Whether to handle incoming messages concurrently.
+            shutdown_timeout (float): Maximum time in seconds to wait for tasks to complete during
+            graceful shutdown. Defaults to 60.0 seconds.
+            mark_inactive_on_shutdown (bool): Whether to mark the agent as inactive in Almanac
+            during shutdown. Set to False for deployments where a new instance replaces this one
+            (e.g., Kubernetes rolling updates). Defaults to True.
+            report_events (bool): Whether to report lifecycle, message, and error telemetry
+            events to Agentverse. Events are only sent if the agent is also registered on
+            Agentverse (resolved at startup). Defaults to True.
+            host (str): The host address the agent's server binds to. Defaults to all
+                interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local loopback
+                connections.
+            forwarded_allow_ips (str): Comma-separated list of proxy IP
+                addresses whose X-Forwarded-For headers are trusted when deriving
+                the client address. Defaults to the loopback addresses only
+                ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+                FORWARDED_ALLOW_IPS environment variable. Set this only when
+                the agent runs behind a trusted reverse proxy.
         """
         self._init_done = False
         self._name = name
         self._port = port or 8000
+        self._host = host
+        self._forwarded_allow_ips = forwarded_allow_ips
 
         self._loop = loop or asyncio.get_event_loop_policy().get_event_loop()
 
@@ -370,14 +417,14 @@ class Agent(Sink):
         self._ledger = get_ledger(network)
         self._almanac_contract = get_almanac_contract(network)
         self._storage = KeyValueStore(self.address[0:16])
-        self._interval_handlers: list[tuple[IntervalCallback, float]] = []
+        self._interval_handlers: list[tuple[IntervalCallback, float | Cron]] = []
         self._interval_messages: set[str] = set()
         self._signed_message_handlers: dict[str, MessageCallback] = {}
         self._unsigned_message_handlers: dict[str, MessageCallback] = {}
         self._rest_handlers: RestHandlerMap = {}
         self._models: dict[str, type[Model]] = {}
         self._replies: dict[str, dict[str, type[Model]]] = {}
-        self._queries: dict[str, asyncio.Future] = {}
+        self._queries: dict[tuple[str, uuid.UUID], asyncio.Future] = {}
         self._dispatcher = dispatcher
         self._message_history: EnvelopeHistory | None = (
             EnvelopeHistory(
@@ -389,10 +436,20 @@ class Agent(Sink):
             if enable_agent_inspector or store_message_history
             else None
         )
-        self._dispenser = Dispenser(msg_cache_ref=self._message_history)
+        self._dispenser = Dispenser()
         self._message_queue = asyncio.Queue()
         self._message_tasks: set[asyncio.Task] = set()
+        self._interval_tasks: set[asyncio.Task] = set()
+        self._rest_tasks: set[asyncio.Task] = set()
+        self._registration_task: asyncio.Task | None = None
+        self._dispenser_task: asyncio.Task | None = None
+        self._message_queue_task: asyncio.Task | None = None
         self._handle_messages_concurrently = handle_messages_concurrently
+        self._shutdown_timeout = shutdown_timeout
+        self._mark_inactive_on_shutdown = mark_inactive_on_shutdown
+        self._report_events = report_events
+        self._events_enabled = False
+        self._events_dispatcher: EventsDispatcher | AgentEventsHandle | None = None
         self._on_startup = []
         self._on_shutdown = []
         self._network = network
@@ -421,8 +478,9 @@ class Agent(Sink):
             self._readme = None
         self._description = description
         self._avatar_url = avatar_url
-
-        self.initialize_wallet_messaging(enable_wallet_messaging)
+        self._banner_url = banner_url
+        self._publish_agent_details = publish_agent_details
+        self._handle = handle
 
         # keep track of supported protocols
         self.protocols: dict[str, Protocol] = {}
@@ -438,17 +496,19 @@ class Agent(Sink):
             loop=self._loop,
             queries=self._queries,
             logger=self._logger,
+            host=self._host,
+            forwarded_allow_ips=self._forwarded_allow_ips,
         )
 
         # define default error message handler
         @self.on_message(ErrorMessage)
         async def _handle_error_message(ctx: Context, sender: str, msg: ErrorMessage):
-            ctx.logger.exception(f"Received error message from {sender}: {msg.error}")
+            ctx.logger.warning(f"Received error message from {sender}: {msg.error}")
 
         # define default rest message handlers if agent inspector is enabled
         if enable_agent_inspector:
 
-            @self.on_rest_get("/agent_info", AgentInfo)  # type: ignore
+            @self.on_rest_get("/agent_info", AgentInfo, allowed_networks=ALL_NETWORKS)  # type: ignore
             async def _handle_get_info(_ctx: Context) -> AgentInfo:
                 return AgentInfo(
                     address=self.address,
@@ -474,19 +534,11 @@ class Agent(Sink):
             async def _handle_connect(
                 _ctx: Context, request: AgentverseConnectRequest
             ) -> RegistrationResponse:
-                profile = (
-                    AgentProfile(
-                        description=description or "",
-                        readme=self._readme or "",
-                        avatar_url=avatar_url or "",
-                    )
-                    if publish_agent_details
-                    else AgentProfile()
-                )
+                profile = self._build_registration_profile()
                 registration_data = RegistrationRequest(
                     address=self.address,
                     name=self.name,
-                    handle=handle,
+                    handle=self._handle,
                     url=request.endpoint,
                     profile=profile,
                     endpoints=self._endpoints,
@@ -517,6 +569,17 @@ class Agent(Sink):
 
         self._init_done = True
 
+    def _build_registration_profile(self) -> AgentProfile:
+        """Build the Agentverse profile payload for registration and connect."""
+        if not self._publish_agent_details:
+            return AgentProfile()
+        return AgentProfile(
+            description=self._description or "",
+            readme=self._readme or "",
+            avatar_url=self._avatar_url or "",
+            banner_url=self._banner_url or "",
+        )
+
     def _build_context(self) -> InternalContext:
         """
         An internal method to build the context for the agent.
@@ -536,9 +599,9 @@ class Agent(Sink):
             resolver=self._resolver,
             dispenser=self._dispenser,
             interval_messages=self._interval_messages,
-            wallet_messaging_client=self._wallet_messaging_client,
             logger=self._logger,
             message_history=self._message_history,
+            events_dispatcher=self._events_dispatcher,
         )
 
     def _initialize_wallet_and_identity(
@@ -575,44 +638,6 @@ class Agent(Sink):
             )
         if name is None:
             self._name = self.address[0:16]
-
-    def initialize_wallet_messaging(
-        self, enable_wallet_messaging: bool | dict[str, str]
-    ):
-        """
-        Initialize wallet messaging for the agent.
-
-        Args:
-            enable_wallet_messaging (bool | dict[str, str]): Wallet messaging configuration.
-        """
-        if enable_wallet_messaging:
-            self._logger.warning(
-                "Wallet messaging is deprecated and will be removed in a future release."
-            )
-            wallet_chain_id = self._ledger.network_config.chain_id
-            if (
-                isinstance(enable_wallet_messaging, dict)
-                and "chain_id" in enable_wallet_messaging
-            ):
-                wallet_chain_id = enable_wallet_messaging["chain_id"]
-
-            try:
-                from uagents.wallet_messaging import WalletMessagingClient
-
-                self._wallet_messaging_client = WalletMessagingClient(
-                    identity=self._identity,
-                    wallet=self._wallet,
-                    chain_id=wallet_chain_id,
-                    logger=self._logger,
-                )
-            except ModuleNotFoundError:
-                self._logger.exception(
-                    "Unable to include wallet messaging. "
-                    "Please install the 'wallet' extra to enable wallet messaging."
-                )
-                self._wallet_messaging_client = None
-        else:
-            self._wallet_messaging_client = None
 
     def _initialize_metadata(self, metadata: dict[str, Any] | None) -> dict[str, Any]:
         """
@@ -864,17 +889,28 @@ class Agent(Sink):
         This method registers with the Almanac contract and schedules the next
         registration.
         """
-        while True:
-            time_until_next_registration = REGISTRATION_UPDATE_INTERVAL_SECONDS
-            try:
-                await self.register()
-            except InsufficientFundsError:
-                time_until_next_registration = 2 * AVERAGE_BLOCK_INTERVAL
-            except Exception as ex:
-                self._logger.exception(f"Failed to register: {ex}")
-                time_until_next_registration = REGISTRATION_RETRY_INTERVAL_SECONDS
+        try:
+            while True:
+                time_until_next_registration = REGISTRATION_UPDATE_INTERVAL_SECONDS
+                try:
+                    await self.register()
+                except InsufficientFundsError:
+                    time_until_next_registration = 2 * AVERAGE_BLOCK_INTERVAL
+                except Exception as ex:
+                    if is_ledger_rpc_unavailable(ex):
+                        self._logger.warning(
+                            "Ledger network unavailable. Registration will retry later"
+                        )
+                        self._logger.debug(ex)
+                    else:
+                        self._logger.exception(f"Failed to register: {ex}")
+                    time_until_next_registration = REGISTRATION_RETRY_INTERVAL_SECONDS
 
-            await asyncio.sleep(time_until_next_registration)
+                await asyncio.sleep(time_until_next_registration)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            self._logger.info("Stopping registration loop.")
 
     def on_interval(
         self,
@@ -892,6 +928,26 @@ class Agent(Sink):
             Callable: The decorator function for registering interval handlers.
         """
         return self._protocol.on_interval(period, messages)
+
+    def on_schedule(
+        self,
+        cron: str,
+        tz: str | tzinfo | None = None,
+        messages: type[Model] | set[type[Model]] | None = None,
+    ):
+        """
+        Decorator to register a handler that runs on a cron schedule.
+
+        Args:
+            cron (str): The cron expression, e.g. "*/5 * * * *" for every 5 minutes.
+            tz (str | tzinfo | None): The timezone to evaluate the schedule in, e.g.
+            "Europe/London". Defaults to UTC.
+            messages (type[Model] | set[type[Model]] | None): Optional message types.
+
+        Returns:
+            Callable: The decorator function for registering scheduled handlers.
+        """
+        return self._protocol.on_schedule(cron, tz, messages)
 
     @deprecated(
         "on_query is deprecated and will be removed in a future release, use on_rest instead."
@@ -970,6 +1026,7 @@ class Agent(Sink):
         endpoint: str,
         request: type[Model] | None,
         response: type[Model],
+        allowed_networks: list[str] | None = None,
     ):
         if self._init_done and self._server.has_rest_endpoint(method, endpoint):
             self._logger.warning(
@@ -985,20 +1042,61 @@ class Agent(Sink):
             self._rest_handlers[(method, endpoint)] = handler
 
             self._server.add_rest_endpoint(
-                self.address, method, endpoint, request, response
+                self.address,
+                method,
+                endpoint,
+                request,
+                response,
+                allowed_networks=allowed_networks,
             )
 
             return handler
 
         return decorator_on_rest
 
-    def on_rest_get(self, endpoint: str, response: type[Model]):
-        """Add a handler for a GET REST endpoint."""
-        return self._on_rest("GET", endpoint, None, response)
+    def on_rest_get(
+        self,
+        endpoint: str,
+        response: type[Model],
+        allowed_networks: list[str] | None = None,
+    ):
+        """Add a handler for a GET REST endpoint.
 
-    def on_rest_post(self, endpoint: str, request: type[Model], response: type[Model]):
-        """Add a handler for a POST REST endpoint."""
-        return self._on_rest("POST", endpoint, request, response)
+        Args:
+            endpoint (str): The path of the endpoint.
+            response (type[Model]): The model defining the response schema.
+            allowed_networks (list[str] | None): Additional networks (in CIDR
+                notation or as single IP addresses) whose clients may access
+                the endpoint, on top of loopback clients, which can always
+                access it. Defaults to None, meaning the endpoint can only be
+                reached from the local machine.
+        """
+        return self._on_rest(
+            "GET", endpoint, None, response, allowed_networks=allowed_networks
+        )
+
+    def on_rest_post(
+        self,
+        endpoint: str,
+        request: type[Model],
+        response: type[Model],
+        allowed_networks: list[str] | None = None,
+    ):
+        """Add a handler for a POST REST endpoint.
+
+        Args:
+            endpoint (str): The path of the endpoint.
+            request (type[Model]): The model defining the request schema.
+            response (type[Model]): The model defining the response schema.
+            allowed_networks (list[str] | None): Additional networks (in CIDR
+                notation or as single IP addresses) whose clients may access
+                the endpoint, on top of loopback clients, which can always
+                access it. Defaults to None, meaning the endpoint can only be
+                reached from the local machine.
+        """
+        return self._on_rest(
+            "POST", endpoint, request, response, allowed_networks=allowed_networks
+        )
 
     def _add_event_handler(
         self,
@@ -1016,17 +1114,6 @@ class Agent(Sink):
             self._on_startup.append(func)
         elif event_type == "shutdown":
             self._on_shutdown.append(func)
-
-    def on_wallet_message(
-        self,
-    ):
-        """Add a handler for wallet messages."""
-        if self._wallet_messaging_client is None:
-            self._logger.warning(
-                "Discarding 'on_wallet_message' handler because wallet messaging is disabled"
-            )
-            return lambda func: func
-        return self._wallet_messaging_client.on_message()
 
     def include(self, protocol: Protocol, publish_manifest: bool = False):
         """
@@ -1137,19 +1224,60 @@ class Agent(Sink):
         if message:
             args.append(message)
 
-        return await handler(*args)  # type: ignore
+        task = asyncio.create_task(handler(*args))  # type: ignore
+        self._rest_tasks.add(task)
+        task.add_done_callback(self._rest_tasks.discard)
 
-    async def _shutdown(self):
-        """Perform shutdown actions."""
+        return await task
+
+    async def _update_agent_status(self, active: bool):
+        """Update agent registration status."""
         try:
             status = AgentStatusUpdate(
-                agent_identifier=self.identifier, is_active=False
+                agent_identifier=self.identifier, is_active=active
             )
             status.sign(self._identity)
             await update_agent_status(status, self._almanac_api_url)
+            label = "active" if active else "inactive"
+            self._logger.info(f"Agent registration status updated to {label}")
         except Exception as ex:
             self._logger.exception(f"Failed to update agent registration status: {ex}")
 
+    async def _resolve_events_enabled(self) -> None:
+        """
+        Resolve whether telemetry events should be reported for this agent.
+
+        Events are enabled only if the `report_events` toggle is on AND the agent
+        is registered on Agentverse. Fails closed on any error.
+        """
+        if not self._report_events:
+            self._events_enabled = False
+            return
+        self._events_enabled = await is_registered_on_agentverse(
+            self._identity, self._agentverse
+        )
+
+    def _report_message_received(self, session: uuid.UUID, sender: str) -> None:
+        """Report a `message` telemetry event for an inbound message."""
+        if self._events_dispatcher is not None:
+            self._events_dispatcher.report_message("received", sender, session)
+
+    def _report_handler_error(self, ex: Exception) -> None:
+        """Report an `error` telemetry event for a message-handler failure."""
+        if self._events_dispatcher is not None:
+            self._events_dispatcher.report_exception(
+                ex, traceback.format_exc(), category="user"
+            )
+
+    async def run_shutdown_tasks(self):
+        """Perform shutdown actions."""
+        if self._events_enabled:
+            await dispatch_events(
+                self._identity,
+                self._agentverse,
+                AgentBatchEvents.from_message("Agent Stopped"),
+                logger=self._logger,
+            )
         for handler in self._on_shutdown:
             try:
                 ctx = self._build_context()
@@ -1160,6 +1288,67 @@ class Agent(Sink):
                 self._logger.exception(f"Runtime Error in shutdown handler: {ex}")
             except Exception as ex:
                 self._logger.exception(f"Exception in shutdown handler: {ex}")
+
+    async def _shutdown(self, tasks: list[asyncio.Task]):
+        """Perform graceful agent shutdown."""
+        # Stop the registration loop
+        if self._registration_task:
+            self._registration_task.cancel()
+            await asyncio.gather(self._registration_task, return_exceptions=True)
+
+        # Register as inactive in the Almanac (if configured)
+        if self._mark_inactive_on_shutdown:
+            await self._update_agent_status(active=False)
+
+        # Cancel mailbox and server tasks to stop receiving new messages
+        main_tasks = [t for t in tasks if not t.done()]
+        for task in main_tasks:
+            task.cancel()
+        await asyncio.gather(*main_tasks, return_exceptions=True)
+
+        # Cancel message queue processor (will drain remaining messages)
+        if self._message_queue_task and not self._message_queue_task.done():
+            self._message_queue_task.cancel()
+            await asyncio.gather(self._message_queue_task, return_exceptions=True)
+
+        # Cancel interval tasks
+        for task in self._interval_tasks:
+            task.cancel()
+
+        # Wait for in-progress handlers to complete
+        all_handler_tasks = list(
+            self._rest_tasks | self._message_tasks | self._interval_tasks
+        )
+        if all_handler_tasks:
+            try:
+                self._logger.info(
+                    f"Waiting for {len(all_handler_tasks)} handler tasks to complete..."
+                )
+                await asyncio.wait_for(
+                    asyncio.gather(*all_handler_tasks, return_exceptions=True),
+                    timeout=self._shutdown_timeout,
+                )
+                self._logger.info("All handlers completed successfully")
+            except asyncio.TimeoutError:
+                self._logger.warning(
+                    f"Some handlers did not complete within {self._shutdown_timeout}s timeout"
+                )
+            except Exception as ex:
+                self._logger.exception(
+                    f"Error while waiting for handlers to complete: {ex}"
+                )
+
+        # Run shutdown handlers
+        await self.run_shutdown_tasks()
+
+        if isinstance(self._events_dispatcher, EventsDispatcher):
+            await self._events_dispatcher.stop()
+        self._events_dispatcher = None
+
+        # Shutdown dispenser, which will try to send any queued outgoing messages first
+        if self._dispenser_task:
+            self._dispenser_task.cancel()
+            await asyncio.gather(self._dispenser_task, return_exceptions=True)
 
     def setup(self):
         """
@@ -1178,7 +1367,9 @@ class Agent(Sink):
         """Start the registration loop."""
         if self._registration_policy:
             if self._endpoints:
-                self._loop.create_task(self._schedule_registration())
+                self._registration_task = self._loop.create_task(
+                    self._schedule_registration()
+                )
             else:
                 self._logger.warning(
                     "No endpoints provided. Skipping registration: Agent won't be reachable."
@@ -1186,10 +1377,26 @@ class Agent(Sink):
 
     def start_message_dispenser(self):
         """Start the message dispenser."""
-        self._loop.create_task(self._dispenser.run())
+        self._dispenser_task = self._loop.create_task(self._dispenser.run())
 
     async def run_startup_tasks(self):
         """Start startup tasks for the agent."""
+        await self._update_agent_status(active=True)
+        await self._resolve_events_enabled()
+        if not self._events_enabled:
+            self._events_dispatcher = None
+        elif self._events_dispatcher is None:
+            self._events_dispatcher = EventsDispatcher(
+                self._identity, self._agentverse, logger=self._logger
+            )
+            await self._events_dispatcher.start()
+        if self._events_enabled:
+            await dispatch_events(
+                self._identity,
+                self._agentverse,
+                AgentBatchEvents.from_message("Agent Started"),
+                logger=self._logger,
+            )
         for handler in self._on_startup:
             try:
                 ctx = self._build_context()
@@ -1204,24 +1411,20 @@ class Agent(Sink):
     def start_interval_tasks(self):
         """Start interval tasks for the agent."""
         for func, period in self._interval_handlers:
-            self._loop.create_task(
-                _run_interval(func, self._logger, self._build_context, period)
+            if isinstance(period, Cron):
+                delays = period.delays()
+            else:
+                delays = itertools.chain([0.0], itertools.repeat(period))
+            task = self._loop.create_task(
+                _run_interval(func, self._logger, self._build_context, delays)
             )
+            self._interval_tasks.add(task)
+            task.add_done_callback(self._interval_tasks.discard)
 
     def start_message_receivers(self):
         """Start message receiving tasks for the agent."""
         # start the background message queue processor
-        self._loop.create_task(self._process_message_queue())
-
-        # start the wallet messaging client if enabled
-        if self._wallet_messaging_client is not None:
-            for task in [
-                self._wallet_messaging_client.poll_server(),
-                self._wallet_messaging_client.process_message_queue(
-                    self._build_context
-                ),
-            ]:
-                self._loop.create_task(task)
+        self._message_queue_task = self._loop.create_task(self._process_message_queue())
 
     async def start_server(self):
         """Start the agent's server."""
@@ -1238,23 +1441,47 @@ class Agent(Sink):
         """Create all tasks for the agent."""
         self.setup()
 
-        tasks = [self.start_server()]
+        coros = [self.start_server()]
 
         # remove server task if mailbox is enabled and no REST handlers are defined
         if self._use_mailbox and not self._rest_handlers:
-            _ = tasks.pop()
+            _ = coros.pop()
         if self._use_mailbox and self._mailbox_client is not None:
-            tasks.append(self._mailbox_client.run())
+            coros.append(self._mailbox_client.run())
+
+        # Convert coroutines to tasks
+        tasks = [self._loop.create_task(coro) for coro in coros]
 
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         except (asyncio.CancelledError, KeyboardInterrupt):
             pass
         finally:
-            await self._shutdown()
-            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            _ = [task.cancel() for task in tasks]
-            await asyncio.gather(*tasks)
+            self._logger.info("Shutting down agent...")
+            try:
+                await asyncio.wait_for(
+                    self._shutdown(tasks), timeout=self._shutdown_timeout
+                )
+            except asyncio.TimeoutError:
+                self._logger.warning(
+                    f"Shutdown did not complete within {self._shutdown_timeout}s timeout"
+                )
+            except Exception as ex:
+                self._logger.exception(f"Error during shutdown: {ex}")
+            finally:
+                # Cancel any remaining tasks
+                remaining_tasks = [
+                    t
+                    for t in asyncio.all_tasks(self._loop)
+                    if t is not asyncio.current_task(self._loop) and not t.done()
+                ]
+                if remaining_tasks:
+                    for task in remaining_tasks:
+                        task.cancel()
+                    with contextlib.suppress(Exception):
+                        await asyncio.gather(*remaining_tasks, return_exceptions=True)
+
+            self._logger.info("Shutting down agent...complete.")
 
     def run(self):
         """
@@ -1262,10 +1489,13 @@ class Agent(Sink):
 
         A fresh event loop is created for the agent and it is closed after the agent stops.
         """
-        with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
-            self._loop.run_until_complete(self.run_async())
-        self._loop.stop()
-        self._loop.close()
+        try:
+            with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
+                self._loop.run_until_complete(self.run_async())
+        finally:
+            if not self._loop.is_closed():
+                self._loop.stop()
+                self._loop.close()
 
     def get_message_protocol(
         self, message_schema_digest
@@ -1284,125 +1514,174 @@ class Agent(Sink):
         model_class: type[Model],
         message: Model,
     ):
+        if self._events_enabled:
+            self._report_message_received(context.session, sender)
         try:
             await handler(context, sender, message)
             context.validate_replies(model_class)
         except OSError as ex:
             self._logger.exception(f"OS Error in message handler: {ex}")
+            self._report_handler_error(ex)
         except RuntimeError as ex:
             self._logger.exception(f"Runtime Error in message handler: {ex}")
+            self._report_handler_error(ex)
         except Exception as ex:
             self._logger.exception(f"Exception in message handler: {ex}")
+            self._report_handler_error(ex)
 
-    async def _process_message_queue(self) -> NoReturn:
-        """Process the message queue."""
-        while True:
-            # get an element from the queue
-            schema_digest, sender, message, session = await self._message_queue.get()
+    async def _process_single_message(
+        self,
+        schema_digest: str,
+        sender: str,
+        message: JsonStr,
+        session: uuid.UUID,
+    ) -> None:
+        """
+        Process a single message from the queue.
 
-            # lookup the model definition
-            model_class: type[Model] | None = self._models.get(schema_digest)
-            if model_class is None:
-                self._logger.warning(
-                    f"Received message with unrecognized schema digest: {schema_digest}"
+        Args:
+            schema_digest (str): The schema digest of the message.
+            sender (str): The sender address.
+            message (JsonStr): The message content.
+            session (uuid.UUID): The session UUID.
+        """
+        # lookup the model definition
+        model_class: type[Model] | None = self._models.get(schema_digest)
+        if model_class is None:
+            self._logger.warning(
+                f"Received message with unrecognized schema digest: {schema_digest}"
+            )
+            return
+
+        protocol_info = self.get_message_protocol(schema_digest)
+        protocol_digest = protocol_info[0] if protocol_info else None
+
+        if self._message_history:
+            self._message_history.add_entry(
+                EnvelopeHistoryEntry(
+                    version=1,
+                    sender=sender,
+                    target=self.address,
+                    session=session,
+                    schema_digest=schema_digest,
+                    protocol_digest=protocol_digest,
+                    payload=message,
                 )
-                continue
-
-            protocol_info = self.get_message_protocol(schema_digest)
-            protocol_digest = protocol_info[0] if protocol_info else None
-
-            if self._message_history:
-                self._message_history.add_entry(
-                    EnvelopeHistoryEntry(
-                        version=1,
-                        sender=sender,
-                        target=self.address,
-                        session=session,
-                        schema_digest=schema_digest,
-                        protocol_digest=protocol_digest,
-                        payload=message,
-                    )
-                )
-
-            context = ExternalContext(
-                agent=AgentRepresentation(
-                    address=self.address,
-                    name=self._name,
-                    identity=self._identity,
-                    prefix=self._prefix,
-                ),
-                storage=self._storage,
-                ledger=self._ledger,
-                resolver=self._resolver,
-                dispenser=self._dispenser,
-                wallet_messaging_client=self._wallet_messaging_client,
-                logger=self._logger,
-                queries=self._queries,
-                session=session,
-                replies=self._replies,
-                message_received=MsgInfo(
-                    message=message, sender=sender, schema_digest=schema_digest
-                ),
-                protocol=protocol_info,
-                message_history=self._message_history,
             )
 
-            # sanity check
-            assert context.session == session, (
-                "Context object should always have message session"
-            )
+        context = ExternalContext(
+            agent=AgentRepresentation(
+                address=self.address,
+                name=self._name,
+                identity=self._identity,
+                prefix=self._prefix,
+            ),
+            storage=self._storage,
+            ledger=self._ledger,
+            resolver=self._resolver,
+            dispenser=self._dispenser,
+            logger=self._logger,
+            queries=self._queries,
+            session=session,
+            replies=self._replies,
+            message_received=MsgInfo(
+                message=message, sender=sender, schema_digest=schema_digest
+            ),
+            protocol=protocol_info,
+            message_history=self._message_history,
+            events_dispatcher=self._events_dispatcher,
+        )
 
-            # parse the received message
-            try:
-                recovered = model_class.parse_raw(message)
-            except ValidationError as ex:
-                self._logger.warning(f"Unable to parse message: {ex}")
+        # sanity check
+        assert context.session == session, (
+            "Context object should always have message session"
+        )
+
+        # parse the received message
+        try:
+            recovered = model_class.parse_raw(message)
+        except ValidationError as ex:
+            self._logger.warning(f"Unable to parse message: {ex}")
+            await _send_error_message(
+                context,
+                sender,
+                ErrorMessage(
+                    error=f"Message does not conform to expected schema: {ex}"
+                ),
+            )
+            return
+
+        # attempt to find the handler
+        handler: MessageCallback | None = self._unsigned_message_handlers.get(
+            schema_digest
+        )
+        if handler is None:
+            if not is_user_address(sender):
+                handler = self._signed_message_handlers.get(schema_digest)
+            elif schema_digest in self._signed_message_handlers:
                 await _send_error_message(
                     context,
                     sender,
                     ErrorMessage(
-                        error=f"Message does not conform to expected schema: {ex}"
+                        error="Message must be sent from verified agent address"
                     ),
                 )
-                continue
+                return
 
-            # attempt to find the handler
-            handler: MessageCallback | None = self._unsigned_message_handlers.get(
-                schema_digest
-            )
-            if handler is None:
-                if not is_user_address(sender):
-                    handler = self._signed_message_handlers.get(schema_digest)
-                elif schema_digest in self._signed_message_handlers:
-                    await _send_error_message(
-                        context,
-                        sender,
-                        ErrorMessage(
-                            error="Message must be sent from verified agent address"
-                        ),
-                    )
-                    continue
-
-            if handler is not None:
-                if self._handle_messages_concurrently:
-                    handler_task = self._loop.create_task(
-                        self._handle_message(
-                            handler=handler,
-                            context=context,
-                            sender=sender,
-                            model_class=model_class,
-                            message=recovered,
-                        )
-                    )
-                    self._message_tasks.add(handler_task)
-                    handler_task.add_done_callback(self._message_tasks.discard)
-                else:
-                    await self._handle_message(
+        if handler is not None:
+            if self._handle_messages_concurrently:
+                handler_task = asyncio.create_task(
+                    self._handle_message(
                         handler=handler,
                         context=context,
                         sender=sender,
                         model_class=model_class,
                         message=recovered,
+                    )
+                )
+                self._message_tasks.add(handler_task)
+                handler_task.add_done_callback(self._message_tasks.discard)
+            else:
+                await self._handle_message(
+                    handler=handler,
+                    context=context,
+                    sender=sender,
+                    model_class=model_class,
+                    message=recovered,
+                )
+
+    async def _process_message_queue(self):
+        """Process the message queue."""
+        try:
+            while True:
+                (
+                    schema_digest,
+                    sender,
+                    message,
+                    session,
+                ) = await self._message_queue.get()
+                try:
+                    await self._process_single_message(
+                        schema_digest, sender, message, session
+                    )
+                except Exception as ex:
+                    self._logger.exception(f"Error processing message: {ex}")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            # Drain remaining messages from queue using get_nowait()
+            while not self._message_queue.empty():
+                try:
+                    schema_digest, sender, message, session = (
+                        self._message_queue.get_nowait()
+                    )
+                    await self._process_single_message(
+                        schema_digest, sender, message, session
+                    )
+                except asyncio.QueueEmpty:
+                    break
+                except Exception as ex:
+                    # Log error but continue draining to prevent message loss
+                    self._logger.error(
+                        f"Error processing message during shutdown: {ex}"
                     )
 
 
@@ -1418,8 +1697,8 @@ class Bureau:
         _agents (list[Agent]): The list of agents to be managed by the bureau.
         _endpoints (list[dict[str, Any]]): The endpoint configuration for the bureau.
         _port (int): The port on which the bureau's server runs.
-        _queries (dict[str, asyncio.Future]): dictionary mapping query senders to their
-        response Futures.
+        _queries (dict[tuple[str, uuid.UUID], asyncio.Future]): dictionary mapping query
+        (sender, session) pairs to their response Futures.
         _logger (Logger): The logger instance.
         _server (ASGIServer): The ASGI server instance for handling requests.
         _agentverse (AgentverseConfig): The agentverse configuration for the bureau.
@@ -1441,6 +1720,9 @@ class Bureau:
         network: AgentNetwork = "testnet",
         loop: asyncio.AbstractEventLoop | None = None,
         log_level: int | str = logging.INFO,
+        shutdown_timeout: int = 60,
+        host: str = HOST,
+        forwarded_allow_ips: str = FORWARDED_ALLOW_IPS,
     ):
         """
         Initialize a Bureau instance.
@@ -1457,22 +1739,37 @@ class Bureau:
             network (Literal["mainnet", "testnet"]): The network to use for the agent.
             loop (asyncio.AbstractEventLoop | None): The event loop.
             log_level (int | str): The logging level for the bureau.
+            shutdown_timeout (int): The timeout for shutting down the bureau.
+            host (str): The host address the bureau's server binds to. Defaults to
+                all interfaces ("0.0.0.0"); use "127.0.0.1" to only accept local
+                loopback connections.
+            forwarded_allow_ips (str): Comma-separated list of proxy IP
+                addresses whose X-Forwarded-For headers are trusted when deriving
+                the client address. Defaults to the loopback addresses only
+                ("127.0.0.1,::1"); this explicitly overrides uvicorn's
+                FORWARDED_ALLOW_IPS environment variable. Set this only when
+                the agent runs behind a trusted reverse proxy.
         """
         self._loop = loop or asyncio.get_event_loop_policy().get_event_loop()
         self._agents: list[Agent] = []
         self._port = port or 8000
-        self._queries: dict[str, asyncio.Future] = {}
+        self._host = host
+        self._forwarded_allow_ips = forwarded_allow_ips
+        self._queries: dict[tuple[str, uuid.UUID], asyncio.Future] = {}
         self._logger = get_logger("bureau", log_level)
         self._server = ASGIServer(
             port=self._port,
             loop=self._loop,
             queries=self._queries,
             logger=self._logger,
+            host=self._host,
+            forwarded_allow_ips=self._forwarded_allow_ips,
         )
         self._agentverse = parse_agentverse_config(agentverse)
         self._endpoints = parse_endpoint_config(
             endpoint, self._agentverse, False, False, self._logger
         )
+        self._shutdown_timeout = shutdown_timeout
         self._use_mailbox = any(
             is_mailbox_agent(agent._endpoints, self._agentverse)
             for agent in self._agents
@@ -1508,6 +1805,10 @@ class Bureau:
                 logger=self._logger,
                 almanac_api=self._agentverse.almanac_api,
             )
+
+        self._shared_events_dispatcher = SharedEventsDispatcher(
+            self._agentverse, logger=self._logger
+        )
 
         if agents is not None:
             for agent in agents:
@@ -1553,6 +1854,12 @@ class Bureau:
         agent._agentverse = self._agentverse
         agent._logger.setLevel(self._logger.level)
 
+        if agent._report_events:
+            dispatcher = EventsDispatcher(agent._identity, self._agentverse)
+            agent._events_dispatcher = self._shared_events_dispatcher.add_agent(
+                dispatcher
+            )
+
     def add(self, agent: Agent):
         """
         Add an agent to the bureau.
@@ -1570,21 +1877,106 @@ class Bureau:
         if not any(agent._endpoints for agent in self._agents):
             return
 
-        while True:
-            time_to_next_registration = REGISTRATION_UPDATE_INTERVAL_SECONDS
-            try:
-                await self._registration_policy.register()
-            except InsufficientFundsError:
-                time_to_next_registration = 2 * AVERAGE_BLOCK_INTERVAL
-            except Exception as ex:
-                self._logger.exception(f"Failed to register: {ex}")
-                time_to_next_registration = REGISTRATION_RETRY_INTERVAL_SECONDS
+        try:
+            while True:
+                time_to_next_registration = REGISTRATION_UPDATE_INTERVAL_SECONDS
+                try:
+                    await self._registration_policy.register()
+                except InsufficientFundsError:
+                    time_to_next_registration = 2 * AVERAGE_BLOCK_INTERVAL
+                except Exception as ex:
+                    if is_ledger_rpc_unavailable(ex):
+                        self._logger.warning(
+                            "Ledger network unavailable. Registration will retry later"
+                        )
+                        self._logger.debug(ex)
+                    else:
+                        self._logger.exception(f"Failed to register: {ex}")
+                    time_to_next_registration = REGISTRATION_RETRY_INTERVAL_SECONDS
 
-            await asyncio.sleep(time_to_next_registration)
+                await asyncio.sleep(time_to_next_registration)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            self._logger.info("Stopping registration loop.")
+
+    async def _shutdown(self, tasks: list[asyncio.Task]):
+        """Perform graceful bureau shutdown."""
+        # Cancel server and mailbox tasks to stop receiving new messages
+        main_tasks = [t for t in tasks if not t.done()]
+        for task in main_tasks:
+            task.cancel()
+        await asyncio.gather(*main_tasks, return_exceptions=True)
+
+        # Shutdown each agent
+        for agent in self._agents:
+            # If agent is running its own registration loop, stop it
+            if agent._registration_task:
+                agent._registration_task.cancel()
+                await asyncio.gather(agent._registration_task, return_exceptions=True)
+
+            # Set agent as inactive in Almanac if configured to do so
+            if agent._mark_inactive_on_shutdown:
+                try:
+                    await agent._update_agent_status(active=False)
+                except Exception as ex:
+                    self._logger.exception(
+                        f"Failed to update agent {agent.name} status to inactive: {ex}"
+                    )
+
+            # Cancel agent's message queue processor
+            if agent._message_queue_task and not agent._message_queue_task.done():
+                agent._message_queue_task.cancel()
+                await asyncio.gather(agent._message_queue_task, return_exceptions=True)
+
+            # Cancel agent's interval tasks
+            for task in agent._interval_tasks:
+                task.cancel()
+
+            # Wait for agent's handlers to complete
+            all_handler_tasks = list(
+                agent._rest_tasks | agent._message_tasks | agent._interval_tasks
+            )
+            if all_handler_tasks:
+                try:
+                    self._logger.info(
+                        f"Waiting for {len(all_handler_tasks)} handler "
+                        f"tasks from agent {agent.name} to complete..."
+                    )
+                    await asyncio.wait_for(
+                        asyncio.gather(*all_handler_tasks, return_exceptions=True),
+                        timeout=agent._shutdown_timeout,
+                    )
+                    self._logger.info(
+                        f"All handlers for agent {agent.name} completed successfully"
+                    )
+                except asyncio.TimeoutError:
+                    self._logger.warning(
+                        f"Some handlers for agent {agent.name} did not complete within timeout"
+                    )
+                except Exception as ex:
+                    self._logger.exception(
+                        f"Error while waiting for agent {agent.name} handlers: {ex}"
+                    )
+
+            # Run agent's shutdown handlers
+            await agent.run_shutdown_tasks()
+
+            # Shutdown agent's dispenser
+            if agent._dispenser_task:
+                agent._dispenser_task.cancel()
+                await asyncio.gather(agent._dispenser_task, return_exceptions=True)
+
+        self._shared_events_dispatcher.stop()
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(
+                self._events_dispatcher_task,
+                timeout=self._shutdown_timeout,
+            )
 
     async def run_async(self):
         """Run the agents managed by the bureau."""
-        tasks = [self._server.serve()]
+        coros = [self._server.serve()]
         if not self._agents:
             self._logger.warning("No agents to run.")
             return
@@ -1595,23 +1987,54 @@ class Bureau:
                 is_mailbox_agent(agent._endpoints, self._agentverse)
                 and agent.mailbox_client is not None
             ):
-                tasks.append(agent.mailbox_client.run())
+                coros.append(agent.mailbox_client.run())
+
+        self._events_dispatcher_task = self._loop.create_task(
+            self._shared_events_dispatcher.run()
+        )
         self._loop.create_task(self._schedule_registration())
+
+        # Convert coroutines to tasks
+        tasks = [self._loop.create_task(coro) for coro in coros]
 
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         except (asyncio.CancelledError, KeyboardInterrupt):
             pass
         finally:
-            for agent in self._agents:
-                await agent._shutdown()
-            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
-            _ = [task.cancel() for task in tasks]
-            await asyncio.gather(*tasks)
+            self._logger.info("Shutting down bureau...")
+            try:
+                await asyncio.wait_for(
+                    self._shutdown(tasks), timeout=self._shutdown_timeout
+                )
+            except asyncio.TimeoutError:
+                self._logger.warning("Bureau shutdown did not complete within timeout")
+            except Exception as ex:
+                self._logger.exception(f"Error during bureau shutdown: {ex}")
+            finally:
+                # Cancel any remaining tasks (check if loop is open to avoid errors on force quit)
+                if not self._loop.is_closed():
+                    remaining_tasks = [
+                        t
+                        for t in asyncio.all_tasks(self._loop)
+                        if t is not asyncio.current_task(self._loop) and not t.done()
+                    ]
+                    if remaining_tasks:
+                        for task in remaining_tasks:
+                            task.cancel()
+                        with contextlib.suppress(Exception):
+                            await asyncio.gather(
+                                *remaining_tasks, return_exceptions=True
+                            )
+
+            self._logger.info("Shutting down bureau...complete.")
 
     def run(self):
         """Run the bureau."""
-        with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
-            self._loop.run_until_complete(self.run_async())
-        self._loop.stop()
-        self._loop.close()
+        try:
+            with contextlib.suppress(asyncio.CancelledError, KeyboardInterrupt):
+                self._loop.run_until_complete(self.run_async())
+        finally:
+            if not self._loop.is_closed():
+                self._loop.stop()
+                self._loop.close()

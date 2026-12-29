@@ -4,7 +4,7 @@
 
 
 
-#### is_mailbox_agent[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L68)
+#### is_mailbox_agent[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L70)
 ```python
 def is_mailbox_agent(endpoints: list[AgentEndpoint],
                      agentverse: AgentverseConfig) -> bool
@@ -18,7 +18,7 @@ Check if the agent is a mailbox agent.
 
 
 
-#### register_in_agentverse[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L92)
+#### register_in_agentverse[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L94)
 ```python
 async def register_in_agentverse(
         request: AgentverseConnectRequest, identity: Identity,
@@ -44,7 +44,7 @@ Registers agent in Agentverse
 
 
 
-#### unregister_in_agentverse[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L163)
+#### unregister_in_agentverse[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L165)
 ```python
 async def unregister_in_agentverse(
         request: AgentverseDisconnectRequest, agent_address: str,
@@ -66,7 +66,7 @@ Unregisters agent in Agentverse
 
 
 
-## MailboxClient Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L194)
+## MailboxClient Objects[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L196)
 
 ```python
 class MailboxClient()
@@ -76,7 +76,7 @@ Client for interacting with the Agentverse mailbox server.
 
 
 
-#### run[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L212)
+#### run[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L214)
 ```python
 async def run()
 ```
@@ -85,7 +85,7 @@ Runs the mailbox client.
 
 
 
-#### attestation[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L318)
+#### attestation[↗](https://github.com/fetchai/uAgents/blob/main/python/src/uagents/mailbox.py#L320)
 ```python
 @property
 def attestation() -> str

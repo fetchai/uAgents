@@ -6,12 +6,12 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import requests
 from cosmpy.aerial.client import LedgerClient
-from pydantic.v1 import ValidationError
 from uagents_core.envelope import Envelope
+from uagents_core.events import AgentEventsHandle, EventsDispatcher
 from uagents_core.identity import parse_identifier
 from uagents_core.models import ERROR_MESSAGE_DIGEST, ErrorMessage, Model
 from uagents_core.types import DeliveryStatus, MsgStatus
@@ -243,26 +243,6 @@ class Context(ABC):
         """
         raise NotImplementedError
 
-    @abstractmethod
-    async def send_wallet_message(
-        self,
-        destination: str,
-        text: str,
-        msg_type: int = 1,
-    ):
-        """
-        Send a message to the wallet of the specified destination.
-
-        Args:
-            destination (str): The destination address to send the message to.
-            text (str): The text of the message to be sent.
-            msg_type (int): The type of the message to be sent.
-
-        Returns:
-            None
-        """
-        raise NotImplementedError
-
 
 class InternalContext(Context):
     """Represents the agent internal context for proactive behaviour."""
@@ -276,9 +256,9 @@ class InternalContext(Context):
         dispenser: "Dispenser",
         session: uuid.UUID | None = None,
         interval_messages: set[str] | None = None,
-        wallet_messaging_client: Any | None = None,
         message_history: EnvelopeHistory | None = None,
         logger: logging.Logger | None = None,
+        events_dispatcher: EventsDispatcher | AgentEventsHandle | None = None,
     ):
         self._agent = agent
         self._storage = storage
@@ -288,9 +268,11 @@ class InternalContext(Context):
         self._logger = logger
         self._session = session or uuid.uuid4()
         self._interval_messages = interval_messages
-        self._wallet_messaging_client = wallet_messaging_client
         self._message_history = message_history
         self._outbound_messages: dict[str, list[tuple[JsonStr, str]]] = {}
+        # Telemetry: a single events client provided by the agent at build time
+        # when telemetry is enabled (otherwise None). Fully optional.
+        self._events_dispatcher = events_dispatcher
 
     @property
     def agent(self) -> "AgentRepresentation":
@@ -459,7 +441,8 @@ class InternalContext(Context):
         wait_for_response: bool = False,
         timeout: int = DEFAULT_ENVELOPE_TIMEOUT_SECONDS,
         protocol_digest: str | None = None,
-        queries: dict[str, asyncio.Future] | None = None,
+        queries: dict[tuple[str, uuid.UUID], asyncio.Future] | None = None,
+        expected_response_digests: set[str] | None = None,
     ) -> MsgStatus:
         # Extract address from destination agent identifier if present
         _, _, parsed_address = parse_identifier(destination)
@@ -467,10 +450,11 @@ class InternalContext(Context):
         result = None
         if parsed_address:
             if sync or wait_for_response:
-                dispatcher.register_pending_response(
+                await dispatcher.register_pending_response(
                     sender=self.agent.address,
                     destination=parsed_address,
                     session=self._session,
+                    expected_schema_digests=expected_response_digests,
                 )
             # Handle local dispatch of messages
             if dispatcher.contains(parsed_address):
@@ -483,11 +467,10 @@ class InternalContext(Context):
                 )
 
             # Handle sync dispatch of messages
-            elif queries and parsed_address in queries:
-                queries[parsed_address].set_result(
-                    (message_body, message_schema_digest)
-                )
-                del queries[parsed_address]
+            elif queries and (parsed_address, self._session) in queries:
+                query_key = (parsed_address, self._session)
+                queries[query_key].set_result((message_body, message_schema_digest))
+                del queries[query_key]
                 result = MsgStatus(
                     status=DeliveryStatus.DELIVERED,
                     detail="Sync message resolved",
@@ -542,7 +525,7 @@ class InternalContext(Context):
                 # Create awaitable future for MsgStatus and sync response
                 fut = asyncio.Future()
 
-                self._queue_envelope(env, endpoints, fut, sync)
+                self._queue_envelope(env, endpoints, fut, sync, timeout)
 
                 try:
                     result = await asyncio.wait_for(fut, timeout)
@@ -560,18 +543,20 @@ class InternalContext(Context):
                         session=self._session,
                     )
 
-        if result.status == DeliveryStatus.DELIVERED and self._message_history:
-            self._message_history.add_entry(
-                EnvelopeHistoryEntry(
-                    version=1,
-                    sender=self.agent.address,
-                    target=destination,
-                    session=self._session,
-                    schema_digest=message_schema_digest,
-                    protocol_digest=protocol_digest,
-                    payload=message_body,
+        if result.status == DeliveryStatus.DELIVERED:
+            self._report_message_sent(parsed_address or destination)
+            if self._message_history:
+                self._message_history.add_entry(
+                    EnvelopeHistoryEntry(
+                        version=1,
+                        sender=self.agent.address,
+                        target=destination,
+                        session=self._session,
+                        schema_digest=message_schema_digest,
+                        protocol_digest=protocol_digest,
+                        payload=message_body,
+                    )
                 )
-            )
 
         return result
 
@@ -581,14 +566,32 @@ class InternalContext(Context):
         endpoints: list[str],
         response_future: asyncio.Future,
         sync: bool = False,
+        timeout: int | None = None,
     ):
         """
         Queue an envelope for processing.
 
         Args:
             envelope (Envelope): The envelope to queue.
+            endpoints (list[str]): The endpoints to send the envelope to.
+            response_future (asyncio.Future): The future to set the response on.
+            sync (bool): True if the message is synchronous. Defaults to False.
+            timeout (int | None): Optional timeout for the HTTP request in seconds.
         """
-        self._dispenser.add_envelope(envelope, endpoints, response_future, sync)
+        self._dispenser.add_envelope(
+            envelope, endpoints, response_future, sync, timeout
+        )
+
+    def _report_message_sent(self, peer: str) -> None:
+        """
+        Report a `message` telemetry event for a successfully sent message.
+
+        Delegates to the events dispatcher (a single non-blocking events client):
+        it must never add latency to or raise into the send path. No-op when
+        telemetry is disabled.
+        """
+        if self._events_dispatcher is not None:
+            self._events_dispatcher.report_message("sent", peer, self._session)
 
     async def send_and_receive(
         self,
@@ -613,6 +616,13 @@ class InternalContext(Context):
         """
         schema_digest = Model.build_schema_digest(message)
 
+        response_types: set[type[Model]] = (
+            {response_type} if isinstance(response_type, type) else response_type
+        )
+        response_type_by_digest: dict[str, type[Model]] = {
+            Model.build_schema_digest(r_type): r_type for r_type in response_types
+        }
+
         msg_status: MsgStatus = await self.send_raw(
             destination=destination,
             message_schema_digest=schema_digest,
@@ -620,6 +630,7 @@ class InternalContext(Context):
             sync=sync,
             wait_for_response=True,
             timeout=timeout,
+            expected_response_digests=set(response_type_by_digest),
         )
 
         _, _, parsed_address = parse_identifier(destination)
@@ -644,49 +655,8 @@ class InternalContext(Context):
                 session=self._session,
             )
 
-        response_types: set[type[Model]] = (
-            {response_type} if isinstance(response_type, type) else response_type
-        )
-
-        response: Model | None = None
-        for r_type in response_types:
-            if response_msg.schema_digest == Model.build_schema_digest(r_type):
-                try:
-                    response = r_type.parse_raw(response_msg.message)
-                    break
-                except ValidationError:
-                    pass
-
-        if response is None:
-            log(
-                logger=self.logger,
-                level=logging.ERROR,
-                message=f"Received unexpected response: {response_msg}",
-            )
-            msg_status = MsgStatus(
-                status=DeliveryStatus.FAILED,
-                detail="Received unexpected response type",
-                destination=destination,
-                endpoint="",
-                session=self._session,
-            )
-
-        return response, msg_status
-
-    async def send_wallet_message(
-        self,
-        destination: str,
-        text: str,
-        msg_type: int = 1,
-    ):  # TODO: restructure wallet messaging
-        if self._wallet_messaging_client is not None:
-            await self._wallet_messaging_client.send(destination, text, msg_type)
-        else:
-            log(
-                logger=self.logger,
-                level=logging.WARNING,
-                message="Cannot send wallet message: no client available",
-            )
+        r_type = response_type_by_digest[response_msg.schema_digest]
+        return r_type.parse_raw(response_msg.message), msg_status
 
 
 class ExternalContext(InternalContext):
@@ -695,8 +665,8 @@ class ExternalContext(InternalContext):
 
     Attributes:
         _message_received (MsgInfo): The received message.
-        _queries (dict[str, asyncio.Future] | None): dictionary mapping query senders to their
-            response Futures.
+        _queries (dict[tuple[str, uuid.UUID], asyncio.Future] | None): dictionary mapping query
+            (sender, session) pairs to their response Futures.
         _replies (dict[str, dict[str, type[Model]]] | None): Dictionary of allowed reply digests
             for each type of incoming message.
         _protocol (tuple[str, Protocol] | None): The supported protocol digest
@@ -706,7 +676,7 @@ class ExternalContext(InternalContext):
     def __init__(
         self,
         message_received: MsgInfo,
-        queries: dict[str, asyncio.Future] | None = None,
+        queries: dict[tuple[str, uuid.UUID], asyncio.Future] | None = None,
         replies: dict[str, dict[str, type[Model]]] | None = None,
         protocol: tuple[str, "Protocol"] | None = None,
         **kwargs,
@@ -716,8 +686,8 @@ class ExternalContext(InternalContext):
 
         Args:
             message_received (MsgInfo): Information about the received message.
-            queries (dict[str, asyncio.Future]): Dictionary mapping query senders to their
-                response Futures.
+            queries (dict[tuple[str, uuid.UUID], asyncio.Future]): Dictionary mapping query
+                (sender, session) pairs to their response Futures.
             replies (dict[str, dict[str, type[Model]]] | None): Dictionary of allowed replies
                 for each type of incoming message.
             protocol (tuple[str, Protocol] | None): The optional tuple of protocols.

@@ -5,7 +5,6 @@ import json
 import logging
 import uuid
 from time import time
-from typing import NoReturn
 
 import aiohttp
 from pydantic import UUID4, ValidationError
@@ -17,11 +16,7 @@ from uagents_core.types import DeliveryStatus, MsgStatus
 from uagents.config import DEFAULT_ENVELOPE_TIMEOUT_SECONDS
 from uagents.dispatch import dispatcher
 from uagents.resolver import GlobalResolver, Resolver
-from uagents.types import (
-    EnvelopeHistory,
-    EnvelopeHistoryEntry,
-    JsonStr,
-)
+from uagents.types import JsonStr
 from uagents.utils import get_logger
 
 LOGGER: logging.Logger = get_logger("dispenser", logging.DEBUG)
@@ -30,11 +25,10 @@ LOGGER: logging.Logger = get_logger("dispenser", logging.DEBUG)
 class Dispenser:
     """Dispenses messages externally."""
 
-    def __init__(self, msg_cache_ref: EnvelopeHistory | None = None):
+    def __init__(self):
         self._envelopes: asyncio.Queue[
-            tuple[Envelope, list[str], asyncio.Future, bool]
+            tuple[Envelope, list[str], asyncio.Future, bool, int | None]
         ] = asyncio.Queue()
-        self._msg_cache_ref = msg_cache_ref
 
     def add_envelope(
         self,
@@ -42,6 +36,7 @@ class Dispenser:
         endpoints: list[str],
         response_future: asyncio.Future,
         sync: bool = False,
+        timeout: int | None = None,
     ) -> None:
         """
         Add an envelope to the dispenser.
@@ -51,28 +46,77 @@ class Dispenser:
             endpoints (list[str]): The endpoints to send the envelope to.
             response_future (asyncio.Future): The future to set the response on.
             sync (bool): True if the message is synchronous. Defaults to False.
+            timeout (int | None): Optional timeout for the HTTP request in seconds.
         """
-        self._envelopes.put_nowait((envelope, endpoints, response_future, sync))
+        self._envelopes.put_nowait(
+            (envelope, endpoints, response_future, sync, timeout)
+        )
 
-    async def run(self) -> NoReturn:
-        """Run the dispenser routine."""
-        while True:
-            env, endpoints, response_future, sync = await self._envelopes.get()
+    async def _process_envelope(
+        self,
+        env: Envelope,
+        endpoints: list[str],
+        response_future: asyncio.Future,
+        sync: bool,
+        timeout: int | None = None,
+    ) -> None:
+        """
+        Process a single envelope by sending it and updating the response future.
 
-            try:
-                result: MsgStatus | Envelope = await send_exchange_envelope(
-                    envelope=env,
-                    endpoints=endpoints,
-                    sync=sync,
-                )
+        Args:
+            env (Envelope): The envelope to send.
+            endpoints (list[str]): The endpoints to send the envelope to.
+            response_future (asyncio.Future): The future to set the response on.
+            sync (bool): True if the message is synchronous.
+            timeout (int | None): Optional timeout for the HTTP request in seconds.
+        """
+        try:
+            result: MsgStatus | Envelope = await send_exchange_envelope(
+                envelope=env,
+                endpoints=endpoints,
+                sync=sync,
+                timeout=timeout,
+            )
+            if not response_future.done():
                 response_future.set_result(result)
+        except Exception as err:
+            if response_future.done():
+                return
+            LOGGER.error(f"Failed to send envelope: {err}")
+            response_future.set_exception(err)
 
-                if self._msg_cache_ref:
-                    self._msg_cache_ref.add_entry(
-                        EnvelopeHistoryEntry.from_envelope(env)
+    async def run(self) -> None:
+        """Run the dispenser routine."""
+        try:
+            while True:
+                (
+                    env,
+                    endpoints,
+                    response_future,
+                    sync,
+                    timeout,
+                ) = await self._envelopes.get()
+                await self._process_envelope(
+                    env, endpoints, response_future, sync, timeout
+                )
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            LOGGER.info("Shutting down dispenser...")
+
+            # Drain remaining messages from queue using get_nowait()
+            while not self._envelopes.empty():
+                try:
+                    env, endpoints, response_future, sync, timeout = (
+                        self._envelopes.get_nowait()
                     )
-            except Exception as err:
-                LOGGER.error(f"Failed to send envelope: {err}")
+                    await self._process_envelope(
+                        env, endpoints, response_future, sync, timeout
+                    )
+                except asyncio.QueueEmpty:
+                    break
+                except Exception as ex:
+                    LOGGER.exception(f"Error processing envelope during shutdown: {ex}")
+
+            LOGGER.info("Shutting down dispenser...complete")
 
 
 async def dispatch_local_message(
@@ -100,7 +144,10 @@ async def dispatch_local_message(
 
 
 async def send_exchange_envelope(
-    envelope: Envelope, endpoints: list[str], sync: bool = False
+    envelope: Envelope,
+    endpoints: list[str],
+    sync: bool = False,
+    timeout: int | None = None,
 ) -> MsgStatus | Envelope:
     """
     Method to send an exchange envelope.
@@ -109,6 +156,8 @@ async def send_exchange_envelope(
         envelope (Envelope): The envelope to send.
         endpoints (list[str]): The endpoints to send the envelope to.
         sync (bool): True if the message is synchronous. Defaults to False.
+        timeout (int | None): Optional timeout for each HTTP request in seconds. If
+            not provided, the underlying HTTP client's default timeout applies.
 
     Returns:
         MsgStatus | Envelope: Either the status of the message or the response envelope.
@@ -119,12 +168,14 @@ async def send_exchange_envelope(
     errors = []
     for endpoint in endpoints:
         try:
+            request_kwargs: dict = {
+                "headers": headers,
+                "data": envelope.model_dump_json(),
+            }
+            if timeout is not None:
+                request_kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout)
             async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    endpoint,
-                    headers=headers,
-                    data=envelope.model_dump_json(),
-                ) as resp:
+                async with session.post(endpoint, **request_kwargs) as resp:
                     success = resp.status == 200
                     if success:
                         if sync:
@@ -159,6 +210,8 @@ async def send_exchange_envelope(
             errors.append(f"Failed to connect: {ex}")
         except ValidationError as ex:
             errors.append(f"Invalid sync response: {ex}")
+        except asyncio.TimeoutError:
+            errors.append(f"Request timed out after {timeout} seconds")
         except Exception as ex:
             errors.append(f"Failed to send message: {ex}")
     LOGGER.error(
@@ -216,7 +269,8 @@ async def send_message_raw(
         response_type (type[Model] | None): The optional type of the response message.
         sender (Identity | str | None): The optional sender identity or user address.
         resolver (Resolver | None): The optional resolver for address-to-endpoint resolution.
-        timeout (int): The timeout for the message response in seconds. Defaults to 30.
+        timeout (int): The timeout for the message response in seconds. Also applied
+            as the HTTP request timeout when contacting each endpoint. Defaults to 30.
         sync (bool): True if the message is synchronous.
 
     Returns:
@@ -264,6 +318,7 @@ async def send_message_raw(
         envelope=env,
         endpoints=endpoints,
         sync=sync,
+        timeout=timeout,
     )
     if isinstance(response, Envelope):
         if env.signature is None:

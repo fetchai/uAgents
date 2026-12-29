@@ -1,12 +1,12 @@
+import ipaddress
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import (
     UUID4,
     BaseModel,
-    ConfigDict,
     Field,
     field_serializer,
     field_validator,
@@ -14,6 +14,10 @@ from pydantic import (
 from typing_extensions import Self
 from uagents_core.envelope import Envelope
 from uagents_core.models import Model
+from uagents_core.types import (  # noqa: F401 - these classes were previously defined in this file, keep it here for backwards compatibility!
+    AgentGeolocation,
+    AgentMetadata,
+)
 
 from uagents.config import (
     MESSAGE_HISTORY_MESSAGE_LIMIT,
@@ -47,38 +51,20 @@ class RestHandlerDetails(BaseModel):
     endpoint: str
     request_model: type[Model] | None = None
     response_model: type[Model | BaseModel]
+    allowed_networks: list[str] | None = None
 
-
-class AgentGeolocation(BaseModel):
-    model_config = ConfigDict(strict=True, allow_inf_nan=False)
-    latitude: Annotated[float, Field(ge=-90, le=90)]
-    longitude: Annotated[float, Field(ge=-180, le=180)]
-    radius: Annotated[float, Field(ge=0)] = 0
-
-    @field_validator("latitude", "longitude")
+    @field_validator("allowed_networks")
     @classmethod
-    def serialize_precision(cls, val: float) -> float:
-        """
-        Round the latitude and longitude to 6 decimal places.
-        Equivalent to 0.11m precision.
-        """
-        return round(val, 6)
-
-
-class AgentMetadata(BaseModel):
-    """
-    Model used to validate metadata for an agent.
-
-    Framework specific fields will be added here to ensure valid serialization.
-    Additional fields will simply be passed through.
-    """
-
-    model_config = ConfigDict(
-        extra="allow",
-        arbitrary_types_allowed=True,
-    )
-
-    geolocation: AgentGeolocation | None = None
+    def _validate_allowed_networks(cls, value: list[str] | None) -> list[str] | None:
+        """Ensure each entry is a valid IP network or address."""
+        if value is None:
+            return value
+        for network in value:
+            try:
+                ipaddress.ip_network(network)
+            except ValueError as err:
+                raise ValueError(f"Invalid IP network or address: {network!r}") from err
+        return value
 
 
 class MsgInfo(BaseModel):
@@ -232,15 +218,13 @@ class EnvelopeHistory:
 
     def apply_retention_policy(self) -> None:
         """Remove entries older than retention period."""
-        cutoff_time = time.time() - self._retention_period
+        # entry timestamps are whole seconds, so compare against a whole-second
+        # cutoff to avoid expiring entries before the retention period has elapsed
+        cutoff_time = int(time.time()) - self._retention_period
 
         # apply retention policy to cache
         if self._cache is not None:
-            for e in self._cache:
-                if e.timestamp < cutoff_time:
-                    self._cache.remove(e)
-                else:
-                    break
+            self._cache = [e for e in self._cache if e.timestamp >= cutoff_time]
             if len(self._cache) > self._message_limit:
                 self._cache = self._cache[-self._message_limit :]
 

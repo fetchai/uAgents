@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import AliasChoices, BaseModel, Field
 
 from uagents_core.identity import Identity, parse_identifier
-from uagents_core.types import AgentEndpoint, AgentInfo, AgentType
+from uagents_core.types import AgentEndpoint, AgentInfo, AgentMetadata, AgentType
 
 
 class AgentRegistrationPolicy(ABC):
@@ -93,6 +93,15 @@ class AgentProfile(BaseModel):
         max_length=4000,
         description="URL to the agent's avatar image",
     )
+    banner_url: str = Field(
+        default="",
+        max_length=4000,
+        description="URL to the agent's profile banner image",
+    )
+    starter_prompts: list[str] = Field(
+        default_factory=list,
+        description="Example chat prompts for agents that support the Chat Protocol",
+    )
 
 
 class RegistrationRequest(BaseModel):
@@ -104,7 +113,7 @@ class RegistrationRequest(BaseModel):
     name: str = Field(
         ...,
         min_length=1,
-        max_length=80,
+        max_length=32,
         description="Agent's public name",
     )
     handle: str | None = Field(
@@ -125,7 +134,7 @@ class RegistrationRequest(BaseModel):
     protocols: list[str] = Field(
         default=[], description="List of supported protocol digests"
     )
-    metadata: dict[str, Any] | None = Field(
+    metadata: AgentMetadata | dict[str, Any] | None = Field(
         default=None, description="Optional metadata for the agent"
     )
 
@@ -182,7 +191,12 @@ class AgentUpdates(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     readme: str | None = Field(default=None, max_length=80000)
     avatar_url: str | None = Field(default=None, max_length=4000)
+    banner_url: str | None = Field(default=None, max_length=4000)
     short_description: str | None = Field(default=None, max_length=300)
+    starter_prompts: list[str] | None = Field(
+        default=None,
+        description="Example chat prompts for agents that support the Chat Protocol",
+    )
     agent_type: str = "custom"
 
 
