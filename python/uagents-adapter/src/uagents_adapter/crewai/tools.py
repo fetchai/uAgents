@@ -50,9 +50,19 @@ from ..common import (
 chat_proto = Protocol(spec=chat_protocol_spec)
 
 
-# Helper function to extract parameters from text using OpenAI's GPT-4o model
+# OpenAI shuts the gpt-4o model down on 14 January 2027 and lists gpt-6-luna as
+# the replacement. Set UAGENTS_PARAM_EXTRACTION_MODEL to use a different model.
+DEFAULT_PARAM_EXTRACTION_MODEL = "gpt-6-luna"
+
+
+def _param_extraction_model() -> str:
+    """Model used for parameter extraction, overridable by environment variable."""
+    return os.environ.get("UAGENTS_PARAM_EXTRACTION_MODEL") or DEFAULT_PARAM_EXTRACTION_MODEL
+
+
+# Helper function to extract parameters from text using an OpenAI chat model
 def extract_params_from_text(text: str, param_keys: List[str]) -> Dict[str, str]:
-    """Extract parameters from text using OpenAI's GPT-4o model."""
+    """Extract parameters from text using an OpenAI chat model."""
     if not has_openai:
         print("OpenAI package not installed. Parameter extraction will not work.")
         return {key: "" for key in param_keys}
@@ -75,7 +85,7 @@ def extract_params_from_text(text: str, param_keys: List[str]) -> Dict[str, str]
     try:
         # Make the API call
         response = client.chat.completions.create(
-            model="gpt-4o",
+            model=_param_extraction_model(),
             messages=[
                 {"role": "system", "content": system_message},
                 {"role": "user", "content": text},
