@@ -180,8 +180,8 @@ class AgentRepresentation:
         Initialize the AgentRepresentation instance.
 
         Args:
-            address (str): The address of the context.
-            name (str | None): The optional name associated with the context.
+            address (str): The address of the agent.
+            name (str | None): The optional name associated with the agent.
             identity (Identity): The identity of the agent.
             prefix (AddressPrefix): The address prefix for the agent's network.
         """
@@ -193,7 +193,7 @@ class AgentRepresentation:
     @property
     def name(self) -> str:
         """
-        Get the name associated with the context or a truncated address if name is None.
+        Get the name associated with the agent or a truncated address if name is None.
 
         Returns:
             str: The name or truncated address.
@@ -205,10 +205,10 @@ class AgentRepresentation:
     @property
     def address(self) -> str:
         """
-        Get the address of the context.
+        Get the address of the agent.
 
         Returns:
-            str: The address of the context.
+            str: The address of the agent.
         """
         return self._address
 
