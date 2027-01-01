@@ -242,6 +242,26 @@ def clean_headings_remove_links(file: Path):
         f.writelines(updated_lines)
 
 
+def source_filepath(markdown_file: Path) -> str:
+    """Path of the source .py file, relative to python/src/uagents/.
+
+    Every directory below the package root is kept, so a module in a subpackage
+    (for example uagents/experimental/dialogues/__init__.py) links to the right
+    file instead of only its last directory (issue #720).
+    """
+    parts = list(markdown_file.parts)
+    if "uagents" in parts:
+        parts = parts[len(parts) - parts[::-1].index("uagents") :]
+    elif len(parts) >= 2:
+        parts = parts[-2:]
+    return (
+        "/".join(parts)
+        .replace('"', "")
+        .replace(".md", ".py")
+        .replace("uagents/", "", 1)
+    )
+
+
 def add_links_from_class_data(markdown_file: Path, classes_data):
     with open(markdown_file, "r", encoding="utf-8") as file:
         content = file.read()
@@ -257,13 +277,7 @@ def add_links_from_class_data(markdown_file: Path, classes_data):
         class_header_pattern = rf"(## {re.escape(class_name)}\s.*?\n)"
         class_match = re.search(class_header_pattern, updated_content, re.DOTALL)
 
-        parts = markdown_file.__str__().split("/")
-        code_filepath = (
-            "/".join(parts[len(parts) - 2 :])
-            .replace('"', "")
-            .replace(".md", ".py")
-            .replace("uagents/", "")
-        )
+        code_filepath = source_filepath(markdown_file)
 
         # probably a module function or var
         if not class_match:
