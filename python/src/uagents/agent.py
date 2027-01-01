@@ -10,7 +10,7 @@ import traceback
 import uuid
 from collections.abc import Iterator
 from datetime import tzinfo
-from typing import Any
+from typing import Any, Optional
 
 import aiohttp
 import requests
@@ -233,6 +233,34 @@ class AgentRepresentation:
         return self._identity
 
 
+def _resolve_event_loop(loop: Optional[asyncio.AbstractEventLoop]) -> asyncio.AbstractEventLoop:
+    """Return the loop to run on, creating one when there is none.
+
+    ``asyncio.get_event_loop_policy().get_event_loop()`` raises on Python 3.14
+    when the thread has no current loop, which broke Agent and Bureau
+    construction there (issue #903). Try the running loop, then the policy, and
+    only then make a new loop.
+    """
+    if loop is not None:
+        return loop
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    try:
+        policy = asyncio.get_event_loop_policy()
+    except AttributeError:
+        policy = None
+    if policy is not None:
+        try:
+            return policy.get_event_loop()
+        except RuntimeError:
+            pass
+    new_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(new_loop)
+    return new_loop
+
+
 class Agent(Sink):
     """
     An agent that interacts within a communication environment.
@@ -385,7 +413,7 @@ class Agent(Sink):
         self._host = host
         self._forwarded_allow_ips = forwarded_allow_ips
 
-        self._loop = loop or asyncio.get_event_loop_policy().get_event_loop()
+        self._loop = _resolve_event_loop(loop)
 
         # initialize wallet and identity
         self._initialize_wallet_and_identity(seed, name, wallet_key_derivation_index)
@@ -1750,7 +1778,7 @@ class Bureau:
                 FORWARDED_ALLOW_IPS environment variable. Set this only when
                 the agent runs behind a trusted reverse proxy.
         """
-        self._loop = loop or asyncio.get_event_loop_policy().get_event_loop()
+        self._loop = _resolve_event_loop(loop)
         self._agents: list[Agent] = []
         self._port = port or 8000
         self._host = host
